@@ -28,8 +28,8 @@ from PyQt6.QtCore import (
 )
 from PyQt6.QtGui import (
     QPixmap, QImage, QPainter, QPainterPath, QAction, QKeySequence,
-    QIcon, QColor, QPen, QBrush, QPalette, QFont, QLinearGradient,
-    QPageLayout, QPageSize
+    QIcon, QColor, QPen, QPalette, QFont, QLinearGradient,
+    QPageLayout, QPageSize, QCursor
 )
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtPrintSupport import (
@@ -40,8 +40,7 @@ from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QMessageBox, QSplitter,
     QTreeWidget, QTreeWidgetItem, QSpinBox, QComboBox, QLineEdit,
     QPushButton, QFrame, QStackedWidget, QDialog, QProgressDialog,
-    QInputDialog, QSizePolicy, QToolButton, QStatusBar, QTabWidget,
-    QRadioButton, QButtonGroup
+    QInputDialog, QSizePolicy, QToolButton, QStatusBar, QTabWidget
 )
 
 APP_NAME = "PdfViewMiya"
@@ -70,6 +69,49 @@ PAPER_SIZES_MM = [
     (182.0, 257.0, "B5"),
     (215.9, 279.4, "Letter"),
     (215.9, 355.6, "Legal"),
+]
+
+# ショートカット一覧（ヘルプ画面とクイック早見表の単一データソース）
+SHORTCUT_SECTIONS = [
+    (
+        "ファイル・検索・印刷",
+        [
+            ("Ctrl + O / Ctrl + T", "PDF ファイルを開く（新規タブ）"),
+            ("Ctrl + P", "印刷プレビューを開いて印刷"),
+            ("Ctrl + F", "ページ内文字検索（Esc で閉じる）"),
+            ("Ctrl + W", "現在のタブを閉じる"),
+            ("Ctrl + Tab / Shift+Tab", "次のタブ / 前のタブへ切り替え"),
+            ("F11", "フルスクリーン表示の切り替え"),
+            ("F1 / Ctrl + /", "ショートカット一覧（ヘルプ）を表示"),
+        ],
+    ),
+    (
+        "ページ移動",
+        [
+            ("← / →", "前のページ / 次のページ"),
+            ("↑ / ↓", "高速縦スクロール"),
+            ("Space / Shift + Space", "1 画面下へ / 1 画面上へ"),
+            ("PageUp / PageDown", "前後のページまたは 1 画面移動"),
+            ("Home / End", "最初のページ / 最後のページ"),
+        ],
+    ),
+    (
+        "拡大・縮小・回転",
+        [
+            ("Ctrl + ホイール / + / -", "拡大・縮小"),
+            ("Ctrl + 0", "実際のサイズ（100%）"),
+            ("Ctrl + 1 / Ctrl + 2", "幅に合わせる / ページに合わせる"),
+            ("Ctrl + Shift + L / R", "左回転 / 右回転"),
+        ],
+    ),
+    (
+        "マウス操作",
+        [
+            ("左クリックドラッグ", "手のひらツールで画面移動"),
+            ("Shift + ホイール", "横方向にスクロール"),
+            ("ホイール（単一ページ時）", "ページ端で前後のページへ移動"),
+        ],
+    ),
 ]
 
 
@@ -376,7 +418,11 @@ def apply_light_theme(app: QApplication):
 
 
 class IconFactory:
-    """外部画像に依存しない高DPI対応ベクターアイコン生成器"""
+    """外部画像に依存しない高DPI対応ベクターアイコン生成器（キャッシュ付き）"""
+
+    _icon_cache: dict[tuple[str, str], QIcon] = {}
+    _app_pixmap_cache: dict[int, QPixmap] = {}
+    _app_icon_cache: QIcon | None = None
 
     @staticmethod
     def _make_canvas(size: int = 24) -> tuple[QPixmap, QPainter]:
@@ -399,6 +445,10 @@ class IconFactory:
 
     @classmethod
     def get(cls, name: str, color: str = "#334155") -> QIcon:
+        cache_key = (name, color)
+        cached = cls._icon_cache.get(cache_key)
+        if cached is not None:
+            return cached
         pm, p = cls._make_canvas(20)
         p.setPen(cls._stroke_pen(color, 1.7))
         p.setBrush(Qt.BrushStyle.NoBrush)
@@ -544,26 +594,39 @@ class IconFactory:
             p.drawLine(QPointF(5.5, 5.5), QPointF(14.5, 14.5))
             p.drawLine(QPointF(14.5, 5.5), QPointF(5.5, 14.5))
 
+        elif name == "plus":
+            p.drawLine(QPointF(10.0, 4.5), QPointF(10.0, 15.5))
+            p.drawLine(QPointF(4.5, 10.0), QPointF(15.5, 10.0))
+
         p.end()
-        return QIcon(pm)
+        icon = QIcon(pm)
+        cls._icon_cache[cache_key] = icon
+        return icon
 
     @classmethod
     def create_app_icon(cls) -> QIcon:
         """同梱の app_icon.ico を読み込み、不在時はベクター描画で生成する"""
+        if cls._app_icon_cache is not None:
+            return cls._app_icon_cache
         ico_path = get_resource_path("app_icon.ico")
         if os.path.isfile(ico_path):
             icon = QIcon(ico_path)
             if not icon.isNull():
+                cls._app_icon_cache = icon
                 return icon
         # フォールバック：ベクター描画でアプリアイコンを生成
         icon = QIcon()
         for sz in (32, 64, 128):
             icon.addPixmap(cls.render_app_pixmap(sz))
+        cls._app_icon_cache = icon
         return icon
 
-    @staticmethod
-    def render_app_pixmap(size: int = 64) -> QPixmap:
+    @classmethod
+    def render_app_pixmap(cls, size: int = 64) -> QPixmap:
         """ウェルカム画面・フォールバック用の高精細アプリロゴを描画する"""
+        cached = cls._app_pixmap_cache.get(size)
+        if cached is not None:
+            return cached
         scale = 2
         pm = QPixmap(size * scale, size * scale)
         pm.fill(Qt.GlobalColor.transparent)
@@ -680,6 +743,7 @@ class IconFactory:
             accent_h * 0.5, accent_h * 0.5,
         )
         p.end()
+        cls._app_pixmap_cache[size] = pm
         return pm
 
 
@@ -1101,7 +1165,7 @@ class AssociationDialog(QDialog):
 class PrintPreviewDialog(QDialog):
     """左に設定パネル・右にリアルタイムプレビューを備えた統合型印刷ダイアログ（常時ライトモード）"""
 
-    def __init__(self, viewer: "PdfViewMiya", parent=None):
+    def __init__(self, viewer: "PdfTabView", parent=None):
         super().__init__(parent or viewer)
         self.viewer = viewer
         self.doc = viewer.doc
@@ -1554,30 +1618,40 @@ class PrintPreviewDialog(QDialog):
         return sorted(result)
 
     def _on_range_changed(self):
+        if not self.doc:
+            return
         mode = self.range_combo.currentData()
         self.custom_range_edit.setVisible(mode == "custom")
         if mode == "all":
-            self._page_indices = list(range(self.doc.page_count))
+            new_indices = list(range(self.doc.page_count))
         elif mode == "current":
-            self._page_indices = [self.viewer.current_page]
+            new_indices = [self.viewer.current_page]
         else:
             parsed = self._parse_page_range(self.custom_range_edit.text())
-            self._page_indices = parsed if parsed else list(range(self.doc.page_count))
+            new_indices = parsed if parsed else list(range(self.doc.page_count))
+        if new_indices == self._page_indices:
+            self._update_page_info()
+            return
+        self._page_indices = new_indices
         self._update_page_info()
         self.preview.updatePreview()
 
     def _apply_custom_range(self):
-        if self.range_combo.currentData() != "custom":
+        if not self.doc or self.range_combo.currentData() != "custom":
             return
         text = self.custom_range_edit.text().strip()
         if not text:
-            self._page_indices = list(range(self.doc.page_count))
+            new_indices = list(range(self.doc.page_count))
         else:
             parsed = self._parse_page_range(text)
             if not parsed:
                 self.info_label.setText("ページ範囲の形式が正しくありません（例: 1-3, 5）")
                 return
-            self._page_indices = parsed
+            new_indices = parsed
+        if new_indices == self._page_indices:
+            self._update_page_info()
+            return
+        self._page_indices = new_indices
         self._update_page_info()
         self.preview.updatePreview()
 
@@ -1657,7 +1731,9 @@ class PrintPreviewDialog(QDialog):
                 if self.printer.colorMode() == QPrinter.ColorMode.GrayScale
                 else "color"
             )
+            self.color_combo.blockSignals(True)
             self.color_combo.setCurrentIndex(1 if self._color_mode == "grayscale" else 0)
+            self.color_combo.blockSignals(False)
             self._update_page_info()
             self.preview.updatePreview()
 
@@ -1908,47 +1984,7 @@ class HelpDialog(QDialog):
         layout.setContentsMargins(18, 16, 18, 16)
         layout.setSpacing(12)
 
-        sections = [
-            (
-                "ファイル・検索・印刷",
-                [
-                    ("Ctrl + O", "PDF ファイルを開く"),
-                    ("Ctrl + P", "印刷プレビューを開いて印刷"),
-                    ("Ctrl + F", "ページ内文字検索（Esc で閉じる）"),
-                    ("Ctrl + W", "現在のファイルを閉じる"),
-                    ("F11", "フルスクリーン表示の切り替え"),
-                ],
-            ),
-            (
-                "ページ移動",
-                [
-                    ("← / →", "前のページ / 次のページ"),
-                    ("↑ / ↓", "高速縦スクロール"),
-                    ("Space / Shift + Space", "1 画面下へ / 1 画面上へ"),
-                    ("PageUp / PageDown", "前後のページまたは 1 画面移動"),
-                    ("Home / End", "最初のページ / 最後のページ"),
-                ],
-            ),
-            (
-                "拡大・縮小・回転",
-                [
-                    ("Ctrl + ホイール / + / -", "拡大・縮小"),
-                    ("Ctrl + 0", "実際のサイズ（100%）"),
-                    ("Ctrl + 1 / Ctrl + 2", "幅に合わせる / ページに合わせる"),
-                    ("Ctrl + Shift + L / R", "左回転 / 右回転"),
-                ],
-            ),
-            (
-                "マウス操作",
-                [
-                    ("左クリックドラッグ", "手のひらツールで画面移動"),
-                    ("Shift + ホイール", "横方向にスクロール"),
-                    ("ホイール（単一ページ時）", "ページ端で前後のページへ移動"),
-                ],
-            ),
-        ]
-
-        for sec_title, rows in sections:
+        for sec_title, rows in SHORTCUT_SECTIONS:
             card = QFrame()
             card.setObjectName("scCard")
             card.setStyleSheet("""
@@ -2093,6 +2129,227 @@ class HelpDialog(QDialog):
         return panel
 
 
+class ShortcutQuickPopup(QFrame):
+    """メインウィンドウの邪魔にならず素早く確認できるショートカット早見ポップオーバー（ライトモード固定）"""
+
+    open_help_requested = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(
+            parent,
+            Qt.WindowType.Tool
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint,
+        )
+        self.setObjectName("shortcutQuickPopup")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setFixedWidth(560)
+        self.setStyleSheet("""
+            QFrame#shortcutQuickPopup {
+                background-color: #FFFFFF;
+                border: 1px solid #CBD5E1;
+                border-radius: 10px;
+            }
+            QFrame#shortcutQuickPopup QLabel {
+                background: transparent;
+                border: none;
+            }
+        """)
+        self._anchor_widget: QWidget | None = None
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.setInterval(180)
+        self._hide_timer.timeout.connect(self._check_auto_hide)
+        self._init_ui()
+
+    def _init_ui(self):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 12, 16, 10)
+        root.setSpacing(10)
+
+        # ヘッダー
+        header = QHBoxLayout()
+        header.setSpacing(8)
+        icon_lbl = QLabel()
+        icon_lbl.setPixmap(IconFactory.get("help", "#0067C0").pixmap(16, 16))
+        header.addWidget(icon_lbl)
+
+        title = QLabel("ショートカット早見表")
+        title.setStyleSheet("font-size: 13px; font-weight: bold; color: #0F172A;")
+        header.addWidget(title)
+
+        badge = QLabel("ポインタを離すと自動で閉じます")
+        badge.setStyleSheet("""
+            background-color: #F1F5F9;
+            color: #64748B;
+            border: 1px solid #E2E8F0;
+            border-radius: 4px;
+            padding: 1px 6px;
+            font-size: 10px;
+        """)
+        header.addWidget(badge)
+        header.addStretch()
+
+        close_btn = QToolButton()
+        close_btn.setIcon(IconFactory.get("close"))
+        close_btn.setIconSize(QSize(14, 14))
+        close_btn.setAutoRaise(True)
+        close_btn.setToolTip("閉じる (Esc)")
+        close_btn.clicked.connect(self.hide)
+        header.addWidget(close_btn)
+        root.addLayout(header)
+
+        sep = QFrame()
+        sep.setFixedHeight(1)
+        sep.setStyleSheet("background-color: #E2E8F0;")
+        root.addWidget(sep)
+
+        # 2列コンパクトグリッド
+        grid_row = QHBoxLayout()
+        grid_row.setSpacing(16)
+
+        left_col = QVBoxLayout()
+        left_col.setSpacing(10)
+        right_col = QVBoxLayout()
+        right_col.setSpacing(10)
+
+        for idx, (sec_title, rows) in enumerate(SHORTCUT_SECTIONS):
+            col = left_col if idx % 2 == 0 else right_col
+            sec_box = QVBoxLayout()
+            sec_box.setSpacing(4)
+
+            sec_lbl = QLabel(sec_title)
+            sec_lbl.setStyleSheet("font-size: 11px; font-weight: bold; color: #0056A3;")
+            sec_box.addWidget(sec_lbl)
+
+            for keys, desc in rows:
+                row = QHBoxLayout()
+                row.setSpacing(6)
+                k_lbl = QLabel(keys)
+                k_lbl.setFixedWidth(122)
+                k_lbl.setStyleSheet("""
+                    background-color: #F8FAFC;
+                    color: #1E293B;
+                    border: 1px solid #CBD5E1;
+                    border-radius: 4px;
+                    padding: 1px 5px;
+                    font-size: 10px;
+                    font-weight: bold;
+                """)
+                row.addWidget(k_lbl)
+
+                d_lbl = QLabel(desc)
+                d_lbl.setWordWrap(True)
+                d_lbl.setStyleSheet("font-size: 11px; color: #334155;")
+                row.addWidget(d_lbl, 1)
+                sec_box.addLayout(row)
+
+            col.addLayout(sec_box)
+
+        left_col.addStretch()
+        right_col.addStretch()
+        grid_row.addLayout(left_col, 1)
+        grid_row.addLayout(right_col, 1)
+        root.addLayout(grid_row)
+
+        footer_sep = QFrame()
+        footer_sep.setFixedHeight(1)
+        footer_sep.setStyleSheet("background-color: #E2E8F0;")
+        root.addWidget(footer_sep)
+
+        footer = QHBoxLayout()
+        footer.setContentsMargins(0, 0, 0, 0)
+        note = QLabel("ツールバーの各ボタンにマウスを重ねてもショートカットを確認できます。")
+        note.setStyleSheet("font-size: 10px; color: #64748B;")
+        footer.addWidget(note)
+        footer.addStretch()
+
+        detail_btn = QPushButton("ヘルプで詳しく見る")
+        detail_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        detail_btn.setStyleSheet("""
+            QPushButton {
+                background: transparent;
+                border: none;
+                color: #0067C0;
+                font-size: 11px;
+                font-weight: bold;
+                padding: 2px 4px;
+            }
+            QPushButton:hover {
+                color: #004585;
+                text-decoration: underline;
+            }
+        """)
+        detail_btn.clicked.connect(self._on_open_help)
+        footer.addWidget(detail_btn)
+        root.addLayout(footer)
+
+    def _on_open_help(self):
+        self.hide()
+        self.open_help_requested.emit()
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Escape, Qt.Key.Key_F1):
+            self.hide()
+            return
+        if event.key() == Qt.Key.Key_Slash and (
+            event.modifiers() & Qt.KeyboardModifier.ControlModifier
+        ):
+            self.hide()
+            return
+        super().keyPressEvent(event)
+
+    def enterEvent(self, event):
+        self._hide_timer.stop()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self.schedule_hide()
+        super().leaveEvent(event)
+
+    def cancel_hide(self):
+        self._hide_timer.stop()
+
+    def schedule_hide(self):
+        self._hide_timer.start()
+
+    def _check_auto_hide(self):
+        if not self.isVisible():
+            return
+        cursor_pos = QCursor.pos()
+        if self.frameGeometry().contains(cursor_pos):
+            return
+        if self._anchor_widget is not None:
+            anchor_rect = QRect(
+                self._anchor_widget.mapToGlobal(self._anchor_widget.rect().topLeft()),
+                self._anchor_widget.size(),
+            )
+            # ボタンとポップアップの隙間通過中もチラつかないよう少しだけ余白を持たせる
+            if anchor_rect.adjusted(-4, -8, 4, 4).contains(cursor_pos):
+                return
+        self.hide()
+
+    def show_above(self, anchor: QWidget):
+        """指定ウィジェット（ステータスバーのボタン等）の直上に画面外へはみ出さないよう表示する"""
+        self._anchor_widget = anchor
+        self._hide_timer.stop()
+        self.adjustSize()
+        size = self.sizeHint()
+        global_anchor = anchor.mapToGlobal(anchor.rect().topRight())
+        x = global_anchor.x() - size.width()
+        y = global_anchor.y() - size.height() - 6
+
+        screen = anchor.screen() or QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            x = max(avail.left() + 8, min(x, avail.right() - size.width() - 8))
+            y = max(avail.top() + 8, min(y, avail.bottom() - size.height() - 8))
+
+        self.move(x, y)
+        self.show()
+
+
 class PixmapCache:
     """メモリ上限付きのページ描画LRUキャッシュ"""
 
@@ -2191,11 +2448,23 @@ class PdfRenderWorker(QThread):
                 return
             self._queued_keys.add(dedup_key)
             self._seq += 1
+            # 同一優先度では最新要求（現在表示中のページ）を最優先処理する
             heapq.heappush(
                 self._queue,
-                (priority, self._seq, doc_id, render_gen, page_index, zoom, rotation, dpr),
+                (priority, -self._seq, doc_id, render_gen, page_index, zoom, rotation, dpr),
             )
             self._cond.notify()
+
+    def prune_queue(self, doc_id: int, render_gen: int, valid_pages: set[int]):
+        """スクロールで画面・先読み範囲外へ去った未処理リクエストをキューから即破棄する"""
+        with self._cond:
+            if not self._queue or doc_id != self._doc_id or render_gen != self._render_gen:
+                return
+            kept = [t for t in self._queue if t[4] in valid_pages]
+            if len(kept) != len(self._queue):
+                heapq.heapify(kept)
+                self._queue = kept
+                self._queued_keys = {(t[2], t[3], t[4]) for t in kept}
 
     def stop(self):
         with self._cond:
@@ -2328,12 +2597,14 @@ class PdfPageWidget(QWidget):
         self._zoom = DEFAULT_ZOOM
         self._rotation = 0
         self._highlights: list[tuple[fitz.Rect, bool]] = []
+        self._cached_highlight_rects: list[tuple[QRectF, bool]] | None = None
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
 
     def has_pixmap(self) -> bool:
         return self._pixmap is not None and not self._pixmap.isNull()
 
     def set_transform_state(self, zoom: float, rotation: int, keep_preview: bool):
+        had_visual = self._pixmap is not None or self._preview_pixmap is not None
         if keep_preview and self._pixmap is not None and not self._pixmap.isNull():
             self._preview_pixmap = self._pixmap
         elif not keep_preview:
@@ -2341,7 +2612,9 @@ class PdfPageWidget(QWidget):
         self._pixmap = None
         self._zoom = zoom
         self._rotation = rotation
-        self.update()
+        self._cached_highlight_rects = None
+        if had_visual or self._highlights:
+            self.update()
 
     def set_rendered_pixmap(self, pixmap: QPixmap):
         self._pixmap = pixmap
@@ -2357,6 +2630,7 @@ class PdfPageWidget(QWidget):
     def set_highlights(self, highlights: list[tuple[fitz.Rect, bool]]):
         if self._highlights != highlights:
             self._highlights = highlights
+            self._cached_highlight_rects = None
             self.update()
 
     def pdf_rect_to_widget_rect(self, pdf_rect: fitz.Rect) -> QRectF:
@@ -2369,6 +2643,28 @@ class PdfPageWidget(QWidget):
             hit_bbox.width,
             hit_bbox.height,
         )
+
+    def _get_highlight_widget_rects(self) -> list[tuple[QRectF, bool]]:
+        if self._cached_highlight_rects is None:
+            mat = fitz.Matrix(self._zoom, self._zoom).prerotate(self._rotation)
+            page_bbox = self.page_rect * mat
+            px0, py0 = page_bbox.x0, page_bbox.y0
+            computed: list[tuple[QRectF, bool]] = []
+            for pdf_rect, is_active in self._highlights:
+                hit_bbox = pdf_rect * mat
+                computed.append(
+                    (
+                        QRectF(
+                            hit_bbox.x0 - px0,
+                            hit_bbox.y0 - py0,
+                            hit_bbox.width,
+                            hit_bbox.height,
+                        ),
+                        is_active,
+                    )
+                )
+            self._cached_highlight_rects = computed
+        return self._cached_highlight_rects
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -2384,11 +2680,10 @@ class PdfPageWidget(QWidget):
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
             painter.drawPixmap(rect, self._preview_pixmap)
 
-        # 検索ハイライトのオーバーレイ描画（PDF再レンダリング不要）
+        # 検索ハイライトのオーバーレイ描画（PDF再レンダリング不要＋矩形キャッシュ済み）
         if self._highlights:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            for pdf_rect, is_active in self._highlights:
-                wrect = self.pdf_rect_to_widget_rect(pdf_rect)
+            for wrect, is_active in self._get_highlight_widget_rects():
                 if is_active:
                     painter.fillRect(wrect, QColor(255, 145, 0, 115))
                     painter.setPen(QPen(QColor(234, 88, 12, 220), 1.5))
@@ -2477,7 +2772,7 @@ class WelcomeWidget(QWidget):
             card_layout.addWidget(assoc_btn)
 
         hint = QLabel(
-            "便利な操作:  Ctrl+ホイール で拡大縮小  /  ドラッグで画面移動  /  Ctrl+F で文字検索"
+            "よく使う操作:  ドラッグで移動  /  Ctrl+ホイールで拡大縮小  /  Shift+ホイールで横スクロール  /  Ctrl+F で文字検索"
         )
         hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         hint.setWordWrap(True)
@@ -2487,21 +2782,16 @@ class WelcomeWidget(QWidget):
         outer.addWidget(card)
 
 
-class PdfViewMiya(QMainWindow):
-    """高速・軽量デスクトップPDFビューア メインウィンドウ"""
+class PdfTabView(QWidget):
+    """単一PDFタブの独立ビューア（非同期レンダリング・目次・検索・印刷・状態を完全分離）"""
 
-    window_closed = pyqtSignal(object)
+    state_changed = pyqtSignal()
+    search_visibility_changed = pyqtSignal(bool)
+    toc_visibility_changed = pyqtSignal(bool)
+    escape_requested = pyqtSignal()
 
-    def __init__(self, window_manager=None):
-        super().__init__()
-        self.window_manager = window_manager
-        self.setWindowTitle(APP_NAME)
-        self.setWindowIcon(IconFactory.create_app_icon())
-        self.resize(1200, 800)
-        self.setAcceptDrops(True)
-
-        # 設定管理
-        self.settings = QSettings(ORG_NAME, APP_NAME)
+    def __init__(self, parent=None):
+        super().__init__(parent)
 
         # ドキュメント・表示状態
         self.doc = None
@@ -2514,17 +2804,26 @@ class PdfViewMiya(QMainWindow):
         self.page_y_tops: list[int] = []
         self.page_y_bottoms: list[int] = []
         self.current_page = 0
-        self.is_updating_ui = False
         self.is_single_page_mode = False
         self.auto_fit_mode: str | None = None  # "width", "page", or None
 
         # 目次とページの対応管理
         self._toc_items_by_page: list[tuple[int, QTreeWidgetItem]] = []
+        self._toc_sorted_pages: list[int] = []
+        self._toc_sorted_items: list[QTreeWidgetItem] = []
 
         # 検索状態
         self._search_query = ""
         self._search_matches: list[tuple[int, fitz.Rect]] = []
+        self._search_by_page: dict[int, list[tuple[int, fitz.Rect]]] = {}
+        self._highlighted_pages: set[int] = set()
+        self._active_search_page: int = -1
         self._search_index = -1
+        self._search_gen = 0
+
+        # 描画保持ページ追跡（スクロール時の O(1) 解放・単一ページ O(1) 切替用）
+        self._loaded_page_indices: set[int] = set()
+        self._active_single_page: int = -1
 
         # パン（ドラッグ移動）用の状態
         self.is_panning = False
@@ -2546,22 +2845,23 @@ class PdfViewMiya(QMainWindow):
         self._resize_timer.setInterval(80)
         self._resize_timer.timeout.connect(self._on_delayed_resize)
 
+        # 連続ホイールズーム時の高精細レンダリングデバウンスタイマー
+        self._zoom_render_timer = QTimer(self)
+        self._zoom_render_timer.setSingleShot(True)
+        self._zoom_render_timer.setInterval(65)
+        self._zoom_render_timer.timeout.connect(self._on_delayed_zoom_render)
+
         self._ui_ready = False
         self._init_ui()
         self._ui_ready = True
         self._render_worker.start()
-        self._update_document_actions_enabled(False)
-        self._update_recent_files_menu()
 
-    def showEvent(self, event):
-        super().showEvent(event)
-        apply_windows_light_titlebar(self)
-
-    def closeEvent(self, event):
-        self._close_current_document(clear_ui=False)
+    def cleanup(self):
+        """タブを閉じる際にタイマー・ワーカー・ドキュメント・キャッシュを確実に解放する"""
+        self._resize_timer.stop()
+        self._zoom_render_timer.stop()
+        self._close_current_document()
         self._render_worker.stop()
-        self.window_closed.emit(self)
-        super().closeEvent(event)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -2569,34 +2869,19 @@ class PdfViewMiya(QMainWindow):
             self._resize_timer.start()
 
     def _init_ui(self):
-        self._init_menu()
-        self._init_toolbar()
-
-        # 中央エリア：ウェルカム画面 と PDFビューア を切り替え
-        self.central_stack = QStackedWidget()
-        self.setCentralWidget(self.central_stack)
-
-        # ページ0: ウェルカム画面
-        self.welcome_widget = WelcomeWidget()
-        self.welcome_widget.open_requested.connect(self.open_pdf)
-        self.welcome_widget.associate_requested.connect(self.open_association_dialog)
-        self.central_stack.addWidget(self.welcome_widget)
-
-        # ページ1: メインビューアコンテナ（検索バー + Splitter）
-        viewer_container = QWidget()
-        viewer_vbox = QVBoxLayout(viewer_container)
-        viewer_vbox.setContentsMargins(0, 0, 0, 0)
-        viewer_vbox.setSpacing(0)
+        vbox = QVBoxLayout(self)
+        vbox.setContentsMargins(0, 0, 0, 0)
+        vbox.setSpacing(0)
 
         # インライン検索バー（初期は非表示）
         self.search_bar = self._build_search_bar()
         self.search_bar.setVisible(False)
-        viewer_vbox.addWidget(self.search_bar)
+        vbox.addWidget(self.search_bar)
 
         # メインレイアウト（Splitterで目次とビューアを分割）
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         self.splitter.splitterMoved.connect(self._on_splitter_moved)
-        viewer_vbox.addWidget(self.splitter, 1)
+        vbox.addWidget(self.splitter, 1)
 
         # 左側：目次（TOC）パネル
         self.toc_panel = QWidget()
@@ -2619,8 +2904,7 @@ class PdfViewMiya(QMainWindow):
         toc_close_btn.setIcon(IconFactory.get("close"))
         toc_close_btn.setToolTip("目次を閉じる")
         toc_close_btn.setAutoRaise(True)
-        toc_close_btn.clicked.connect(lambda: self.toc_action.setChecked(False))
-        toc_close_btn.clicked.connect(lambda: self.toggle_toc(False))
+        toc_close_btn.clicked.connect(self._close_toc_panel)
         toc_header_layout.addWidget(toc_close_btn)
         toc_layout.addWidget(toc_header)
 
@@ -2651,21 +2935,14 @@ class PdfViewMiya(QMainWindow):
         self.scroll_layout.setContentsMargins(20, 20, 20, 20)
         self.scroll_area.setWidget(self.scroll_widget)
 
-        self.central_stack.addWidget(viewer_container)
-        self.central_stack.setCurrentIndex(0)
-
-        # スクロールイベント
+        # スクロールイベント（横スクロールでは可視ページ不変のため縦のみ接続しパン操作を高速化）
         self.scroll_area.verticalScrollBar().valueChanged.connect(self.on_scroll)
-        self.scroll_area.horizontalScrollBar().valueChanged.connect(self.on_scroll)
 
         # イベントフィルター（全ウィジェット生成後にまとめて登録）
         self.search_input.installEventFilter(self)
         self.scroll_area.installEventFilter(self)
         self.scroll_area.viewport().installEventFilter(self)
         self.scroll_area.viewport().setCursor(Qt.CursorShape.OpenHandCursor)
-
-        # ステータスバー
-        self._init_status_bar()
 
     def _build_search_bar(self) -> QFrame:
         bar = QFrame()
@@ -2714,6 +2991,1219 @@ class PdfViewMiya(QMainWindow):
 
         return bar
 
+    def _sync_fit_action_states(self):
+        self.state_changed.emit()
+
+    def _sync_zoom_display(self):
+        self.state_changed.emit()
+
+    def _update_status_bar(self):
+        self.state_changed.emit()
+
+    # ---------------- イベントフィルター ----------------
+
+    def eventFilter(self, obj, event):
+        if not getattr(self, "_ui_ready", False):
+            return super().eventFilter(obj, event)
+
+        # 検索ボックスでの Esc / Shift+Enter ハンドリング
+        if obj is self.search_input and event.type() == QEvent.Type.KeyPress:
+            if event.key() == Qt.Key.Key_Escape:
+                self.close_search_bar()
+                return True
+            if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                if QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier:
+                    self.search_prev()
+                    return True
+
+        # ビューポートに対するマウス＆ホイール操作（二重処理防止のため viewport のみ）
+        if obj is self.scroll_area.viewport():
+            etype = event.type()
+            if etype == QEvent.Type.Wheel:
+                return self._handle_wheel_event(event)
+            elif etype == QEvent.Type.MouseButtonPress:
+                if event.button() == Qt.MouseButton.LeftButton:
+                    self.is_panning = True
+                    self.last_mouse_global_pos = event.globalPosition()
+                    self.scroll_area.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
+                    self.scroll_area.setFocus()
+                    return True
+            elif etype == QEvent.Type.MouseMove:
+                if self.is_panning and self.last_mouse_global_pos is not None:
+                    curr = event.globalPosition()
+                    delta = curr - self.last_mouse_global_pos
+                    h_bar = self.scroll_area.horizontalScrollBar()
+                    v_bar = self.scroll_area.verticalScrollBar()
+                    h_bar.setValue(int(h_bar.value() - delta.x()))
+                    v_bar.setValue(int(v_bar.value() - delta.y()))
+                    self.last_mouse_global_pos = curr
+                    return True
+            elif etype == QEvent.Type.MouseButtonRelease:
+                if event.button() == Qt.MouseButton.LeftButton and self.is_panning:
+                    self.is_panning = False
+                    self.last_mouse_global_pos = None
+                    self.scroll_area.viewport().setCursor(Qt.CursorShape.OpenHandCursor)
+                    return True
+
+        # キーボード操作（scroll_area 側で1回だけ処理）
+        if obj is self.scroll_area and event.type() == QEvent.Type.KeyPress:
+            return self._handle_key_press(event)
+
+        return super().eventFilter(obj, event)
+
+    def _handle_wheel_event(self, event) -> bool:
+        if not self.doc:
+            return False
+
+        modifiers = QApplication.keyboardModifiers()
+        delta_y = event.angleDelta().y()
+        if delta_y == 0:
+            return False
+
+        if modifiers == Qt.KeyboardModifier.ControlModifier:
+            anchor = event.position()
+            if delta_y > 0:
+                self.zoom_in(anchor_pos=anchor, defer_render=True)
+            else:
+                self.zoom_out(anchor_pos=anchor, defer_render=True)
+            return True
+
+        if modifiers == Qt.KeyboardModifier.ShiftModifier:
+            h_bar = self.scroll_area.horizontalScrollBar()
+            h_bar.setValue(h_bar.value() - delta_y)
+            return True
+
+        if self.is_single_page_mode:
+            v_bar = self.scroll_area.verticalScrollBar()
+            now = time.monotonic()
+            if delta_y > 0 and v_bar.value() <= v_bar.minimum():
+                if now - self._last_wheel_page_turn >= 0.18:
+                    self._last_wheel_page_turn = now
+                    self.prev_page()
+                return True
+            if delta_y < 0 and v_bar.value() >= v_bar.maximum():
+                if now - self._last_wheel_page_turn >= 0.18:
+                    self._last_wheel_page_turn = now
+                    self.next_page()
+                return True
+
+        return False
+
+    def _handle_key_press(self, event) -> bool:
+        if not self.doc:
+            return False
+
+        key = event.key()
+        v_bar = self.scroll_area.verticalScrollBar()
+
+        if key == Qt.Key.Key_Escape:
+            self.escape_requested.emit()
+            if self.search_bar.isVisible():
+                self.close_search_bar()
+            return True
+
+        if key == Qt.Key.Key_Space:
+            modifiers = QApplication.keyboardModifiers()
+            if modifiers & Qt.KeyboardModifier.ShiftModifier:
+                if self.is_single_page_mode and v_bar.value() <= v_bar.minimum():
+                    self.prev_page()
+                else:
+                    v_bar.setValue(v_bar.value() - v_bar.pageStep())
+            else:
+                if self.is_single_page_mode and v_bar.value() >= v_bar.maximum():
+                    self.next_page()
+                else:
+                    v_bar.setValue(v_bar.value() + v_bar.pageStep())
+            return True
+
+        if key == Qt.Key.Key_Up:
+            v_bar.setValue(v_bar.value() - 150)
+            return True
+        if key == Qt.Key.Key_Down:
+            v_bar.setValue(v_bar.value() + 150)
+            return True
+        if key == Qt.Key.Key_Left:
+            self.prev_page()
+            return True
+        if key == Qt.Key.Key_Right:
+            self.next_page()
+            return True
+        if key == Qt.Key.Key_PageUp:
+            if self.is_single_page_mode or v_bar.value() <= v_bar.minimum():
+                self.prev_page()
+            else:
+                v_bar.setValue(v_bar.value() - v_bar.pageStep())
+            return True
+        if key == Qt.Key.Key_PageDown:
+            if self.is_single_page_mode or v_bar.value() >= v_bar.maximum():
+                self.next_page()
+            else:
+                v_bar.setValue(v_bar.value() + v_bar.pageStep())
+            return True
+        if key == Qt.Key.Key_Home:
+            self.jump_to_page(1)
+            return True
+        if key == Qt.Key.Key_End:
+            self.jump_to_page(self.doc.page_count)
+            return True
+
+        return False
+
+    # ---------------- PDF 読み込み・解放 ----------------
+
+    def _close_current_document(self):
+        self._doc_id += 1
+        self._render_generation += 1
+        self._render_worker.close_document(self._doc_id)
+        self._pixmap_cache.clear()
+
+        if self.doc is not None:
+            try:
+                self.doc.close()
+            except Exception:
+                pass
+            self.doc = None
+
+        self.file_path = None
+        self._doc_password = ""
+        self.page_base_rects.clear()
+        self.page_y_tops.clear()
+        self.page_y_bottoms.clear()
+        self._toc_items_by_page.clear()
+        self._toc_sorted_pages.clear()
+        self._toc_sorted_items.clear()
+        self._loaded_page_indices.clear()
+        self._active_single_page = -1
+        self._zoom_render_timer.stop()
+        self._clear_search_state()
+        self._clear_page_widgets()
+
+    def _clear_page_widgets(self):
+        while self.scroll_layout.count():
+            item = self.scroll_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        self.page_widgets.clear()
+        self._loaded_page_indices.clear()
+        self._active_single_page = -1
+
+    def set_document(self, norm_path: str, new_doc, password_used: str, base_rects: list[fitz.Rect]):
+        """検証・認証済みの PDF ドキュメントをこのタブへ反映する"""
+        self._close_current_document()
+        self.doc = new_doc
+        self.file_path = norm_path
+        self._doc_password = password_used
+        self.page_base_rects = base_rects
+        self.zoom = DEFAULT_ZOOM
+        self.rotation = 0
+        self.current_page = 0
+        self.auto_fit_mode = "page"
+
+        self._doc_id += 1
+        self._render_generation += 1
+        self._render_worker.open_document(self._doc_id, norm_path, password_used)
+
+        self.close_search_bar()
+        self.load_toc()
+        self.setup_pages()
+        self.scroll_area.verticalScrollBar().setValue(0)
+        self.scroll_area.horizontalScrollBar().setValue(0)
+        self.state_changed.emit()
+
+    # ---------------- 目次（TOC） ----------------
+
+    def load_toc(self):
+        self.toc_tree.clear()
+        self._toc_items_by_page.clear()
+        self._toc_sorted_pages.clear()
+        self._toc_sorted_items.clear()
+        if not self.doc:
+            return
+
+        toc = self.doc.get_toc()
+        if not toc:
+            item = QTreeWidgetItem(["目次がありません"])
+            item.setFlags(Qt.ItemFlag.NoItemFlags)
+            item.setForeground(0, QColor("#94A3B8"))
+            self.toc_tree.addTopLevelItem(item)
+            return
+
+        items = {}
+        for level, title, page in toc:
+            item = QTreeWidgetItem([title])
+            if isinstance(page, int) and 1 <= page <= self.doc.page_count:
+                item.setData(0, Qt.ItemDataRole.UserRole, page)
+                self._toc_items_by_page.append((page - 1, item))
+
+            if level <= 1:
+                self.toc_tree.addTopLevelItem(item)
+            else:
+                parent_level = level - 1
+                while parent_level > 0 and parent_level not in items:
+                    parent_level -= 1
+                if parent_level in items:
+                    items[parent_level].addChild(item)
+                else:
+                    self.toc_tree.addTopLevelItem(item)
+            items[level] = item
+
+        if self._toc_items_by_page:
+            sorted_pairs = sorted(enumerate(self._toc_items_by_page), key=lambda t: (t[1][0], t[0]))
+            self._toc_sorted_pages = [pair[1][0] for pair in sorted_pairs]
+            self._toc_sorted_items = [pair[1][1] for pair in sorted_pairs]
+
+        self.toc_tree.expandAll()
+        self._highlight_current_toc_item()
+
+    def _highlight_current_toc_item(self):
+        if not self._toc_sorted_pages or not self.toc_panel.isVisible():
+            return
+        pos = bisect.bisect_right(self._toc_sorted_pages, self.current_page) - 1
+        if pos < 0:
+            return
+        active_item = self._toc_sorted_items[pos]
+        if active_item is not None and self.toc_tree.currentItem() is not active_item:
+            self.toc_tree.blockSignals(True)
+            self.toc_tree.setCurrentItem(active_item)
+            self.toc_tree.blockSignals(False)
+
+    def on_toc_clicked(self, item, column):
+        page = item.data(0, Qt.ItemDataRole.UserRole)
+        if isinstance(page, int) and 1 <= page <= (self.doc.page_count if self.doc else 0):
+            self.jump_to_page(page)
+
+    def _close_toc_panel(self):
+        self.toggle_toc(False)
+        self.toc_visibility_changed.emit(False)
+
+    def toggle_toc(self, checked: bool):
+        self.toc_panel.setVisible(checked)
+        if checked:
+            self._highlight_current_toc_item()
+        if self.doc is not None and self.auto_fit_mode in ("width", "page"):
+            self._resize_timer.start()
+        self.toc_visibility_changed.emit(checked)
+
+    def _on_splitter_moved(self, pos: int, index: int):
+        if self.doc is not None and self.auto_fit_mode in ("width", "page"):
+            self._resize_timer.start()
+
+    def _on_delayed_resize(self):
+        if not self.doc or self.doc.is_closed:
+            return
+        if self.auto_fit_mode == "width":
+            self.fit_to_width(auto=True)
+        elif self.auto_fit_mode == "page":
+            self.fit_to_page(auto=True)
+
+    def _on_delayed_zoom_render(self):
+        if not self.doc or self.doc.is_closed:
+            return
+        self.on_scroll(request_renders=True)
+
+    # ---------------- ページレイアウト・変換 ----------------
+
+    def toggle_single_page(self, checked: bool):
+        self.is_single_page_mode = checked
+        if not self.doc:
+            return
+
+        if checked:
+            if self.auto_fit_mode is None:
+                self.auto_fit_mode = "page"
+                self._sync_fit_action_states()
+            self._active_single_page = -1
+            self.update_page_visibility()
+            if self.auto_fit_mode == "width":
+                self.fit_to_width(auto=True)
+            else:
+                self.fit_to_page(auto=True)
+            self.scroll_area.verticalScrollBar().setValue(0)
+            self.scroll_area.horizontalScrollBar().setValue(0)
+        else:
+            self._active_single_page = -1
+            self.update_page_visibility()
+            self.apply_transformations(keep_preview=False)
+            self._scroll_to_page_index(self.current_page)
+
+    def update_page_visibility(self):
+        if self.is_single_page_mode and 0 <= self._active_single_page < len(self.page_widgets):
+            prev_idx = self._active_single_page
+            if prev_idx != self.current_page:
+                self.page_widgets[prev_idx].setVisible(False)
+                self.page_widgets[prev_idx].setFixedSize(0, 0)
+                self.page_widgets[prev_idx].release_pixmap()
+                self._loaded_page_indices.discard(prev_idx)
+            if 0 <= self.current_page < len(self.page_widgets):
+                self.page_widgets[self.current_page].setVisible(True)
+            self._active_single_page = self.current_page
+            return
+
+        for i, widget in enumerate(self.page_widgets):
+            visible = (not self.is_single_page_mode) or (i == self.current_page)
+            widget.setVisible(visible)
+            if not visible:
+                widget.setFixedSize(0, 0)
+                widget.release_pixmap()
+                self._loaded_page_indices.discard(i)
+        self._active_single_page = self.current_page if self.is_single_page_mode else -1
+
+    def setup_pages(self):
+        self._clear_page_widgets()
+        if not self.doc or self.doc.page_count == 0:
+            return
+
+        self.scroll_widget.setUpdatesEnabled(False)
+        try:
+            for i, rect in enumerate(self.page_base_rects):
+                pw = PdfPageWidget(i, rect)
+                self.scroll_layout.addWidget(pw)
+                self.page_widgets.append(pw)
+            self.update_page_visibility()
+        finally:
+            self.scroll_widget.setUpdatesEnabled(True)
+
+        if self.is_single_page_mode or self.auto_fit_mode == "page":
+            self.fit_to_page(auto=True)
+        elif self.auto_fit_mode == "width":
+            self.fit_to_width(auto=True)
+        else:
+            self.apply_transformations(keep_preview=False)
+
+    def _compute_logical_page_size(self, page_index: int, zoom: float, rotation: int) -> tuple[int, int]:
+        rect = self.page_base_rects[page_index]
+        if rotation % 180 != 0:
+            w, h = rect.height * zoom, rect.width * zoom
+        else:
+            w, h = rect.width * zoom, rect.height * zoom
+        return max(1, int(round(w))), max(1, int(round(h)))
+
+    def _capture_scroll_anchor(self, viewport_pos: QPointF | None) -> tuple[int, float, float, float, float] | None:
+        """ズーム前のアンカー（ページ番号とページ内相対座標）を記録する"""
+        if not self.page_widgets:
+            return None
+        vp = self.scroll_area.viewport()
+        if isinstance(viewport_pos, QPointF):
+            vx = viewport_pos.x()
+            vy = viewport_pos.y()
+        else:
+            vx = vp.width() * 0.5
+            vy = vp.height() * 0.5
+
+        content_x = self.scroll_area.horizontalScrollBar().value() + vx
+        content_y = self.scroll_area.verticalScrollBar().value() + vy
+
+        if self.is_single_page_mode:
+            idx = self.current_page
+        else:
+            idx = self._find_page_at_y(int(content_y))
+
+        if not (0 <= idx < len(self.page_widgets)):
+            return None
+        w = self.page_widgets[idx]
+        pw = max(1, w.width())
+        ph = max(1, w.height())
+        rel_x = (content_x - w.x()) / pw
+        rel_y = (content_y - w.y()) / ph
+        return (idx, rel_x, rel_y, vx, vy)
+
+    def _restore_scroll_anchor(self, anchor: tuple[int, float, float, float, float] | None):
+        if anchor is None or not self.page_widgets:
+            return
+        idx, rel_x, rel_y, vx, vy = anchor
+        if not (0 <= idx < len(self.page_widgets)):
+            return
+        w = self.page_widgets[idx]
+        target_content_x = w.x() + rel_x * w.width()
+        target_content_y = w.y() + rel_y * w.height()
+        self.scroll_area.horizontalScrollBar().setValue(int(round(target_content_x - vx)))
+        self.scroll_area.verticalScrollBar().setValue(int(round(target_content_y - vy)))
+
+    def apply_transformations(
+        self,
+        keep_preview: bool = True,
+        preserve_anchor: bool = False,
+        anchor_pos: QPointF | None = None,
+        defer_render: bool = False,
+    ):
+        if not self.doc or self.doc.is_closed or not self.page_widgets:
+            return
+
+        anchor = self._capture_scroll_anchor(anchor_pos) if preserve_anchor else None
+
+        self._render_generation += 1
+        self._render_worker.set_render_generation(self._render_generation)
+        if defer_render:
+            self._zoom_render_timer.start()
+        else:
+            self._zoom_render_timer.stop()
+
+        margins = self.scroll_layout.contentsMargins()
+        spacing = self.scroll_layout.spacing()
+        curr_y = margins.top()
+        dpr = round(self.devicePixelRatioF(), 2)
+        z_key = round(self.zoom, 4)
+
+        self.scroll_widget.setUpdatesEnabled(False)
+        try:
+            if self.is_single_page_mode:
+                if len(self.page_y_tops) != len(self.page_widgets):
+                    self.page_y_tops = [0] * len(self.page_widgets)
+                    self.page_y_bottoms = [0] * len(self.page_widgets)
+                if 0 <= self.current_page < len(self.page_widgets):
+                    i = self.current_page
+                    widget = self.page_widgets[i]
+                    w, h = self._compute_logical_page_size(i, self.zoom, self.rotation)
+                    widget.setFixedSize(w, h)
+                    self.page_y_tops[i] = curr_y
+                    self.page_y_bottoms[i] = curr_y + h
+
+                    cached = self._pixmap_cache.get((i, z_key, self.rotation, dpr))
+                    widget.set_transform_state(self.zoom, self.rotation, keep_preview=keep_preview)
+                    if cached is not None:
+                        widget.set_rendered_pixmap(cached)
+                        self._loaded_page_indices.add(i)
+                    elif not keep_preview:
+                        self._loaded_page_indices.discard(i)
+            else:
+                self.page_y_tops = [0] * len(self.page_widgets)
+                self.page_y_bottoms = [0] * len(self.page_widgets)
+
+                for i, widget in enumerate(self.page_widgets):
+                    w, h = self._compute_logical_page_size(i, self.zoom, self.rotation)
+                    widget.setFixedSize(w, h)
+                    self.page_y_tops[i] = curr_y
+                    self.page_y_bottoms[i] = curr_y + h
+                    curr_y += h + spacing
+
+                    # キャッシュヒットなら即適用、未ヒットならズーム中プレビュー保持
+                    cached = self._pixmap_cache.get((i, z_key, self.rotation, dpr))
+                    widget.set_transform_state(self.zoom, self.rotation, keep_preview=keep_preview)
+                    if cached is not None:
+                        widget.set_rendered_pixmap(cached)
+                        self._loaded_page_indices.add(i)
+                    elif not keep_preview:
+                        self._loaded_page_indices.discard(i)
+
+            self.scroll_layout.activate()
+            self.scroll_widget.adjustSize()
+
+            if anchor is not None:
+                self._restore_scroll_anchor(anchor)
+        finally:
+            self.scroll_widget.setUpdatesEnabled(True)
+
+        self._sync_zoom_display()
+        self.on_scroll(request_renders=not defer_render)
+
+    # ---------------- 高速 O(log N) スクロール＆非同期レンダリング ----------------
+
+    def _find_page_at_y(self, y: int) -> int:
+        if not self.page_y_bottoms:
+            return 0
+        idx = bisect.bisect_left(self.page_y_bottoms, y)
+        return max(0, min(idx, len(self.page_widgets) - 1))
+
+    def on_scroll(self, _value=None, *, request_renders: bool = True):
+        if not self.doc or self.doc.is_closed or not self.page_widgets:
+            return
+
+        dpr = round(self.devicePixelRatioF(), 2)
+        z_key = round(self.zoom, 4)
+
+        if self.is_single_page_mode:
+            if 0 <= self.current_page < len(self.page_widgets):
+                wanted = {self.current_page}
+                self._ensure_page_rendered(
+                    self.current_page, z_key, dpr, priority=0, request_render=request_renders
+                )
+                # 単一ページモードでも前後1ページを裏で先読みしておく（ページ送りが瞬時に！）
+                if self.current_page + 1 < len(self.page_widgets):
+                    wanted.add(self.current_page + 1)
+                    if request_renders:
+                        self._prefetch_page(self.current_page + 1, z_key, dpr)
+                if self.current_page - 1 >= 0:
+                    wanted.add(self.current_page - 1)
+                    if request_renders:
+                        self._prefetch_page(self.current_page - 1, z_key, dpr)
+                if request_renders:
+                    self._render_worker.prune_queue(self._doc_id, self._render_generation, wanted)
+            return
+
+        v_val = self.scroll_area.verticalScrollBar().value()
+        vp_h = self.scroll_area.viewport().height()
+        view_top = v_val
+        view_bottom = v_val + vp_h
+        center_y = v_val + vp_h // 2
+
+        first_vis = self._find_page_at_y(view_top)
+        last_vis = self._find_page_at_y(view_bottom)
+        center_page = self._find_page_at_y(center_y)
+
+        prefetch_start = max(0, first_vis - 2)
+        prefetch_end = min(len(self.page_widgets) - 1, last_vis + 2)
+
+        if request_renders:
+            wanted = set(range(prefetch_start, prefetch_end + 1))
+            self._render_worker.prune_queue(self._doc_id, self._render_generation, wanted)
+
+        # 画面内ページを最優先描画
+        for i in range(first_vis, last_vis + 1):
+            self._ensure_page_rendered(i, z_key, dpr, priority=0, request_render=request_renders)
+
+        # 前後2ページを先読み（プリフェッチ）
+        if request_renders:
+            for i in range(prefetch_start, first_vis):
+                self._ensure_page_rendered(i, z_key, dpr, priority=1, request_render=True)
+            for i in range(last_vis + 1, prefetch_end + 1):
+                self._ensure_page_rendered(i, z_key, dpr, priority=1, request_render=True)
+
+        # バッファ外ページのウィジェット参照を O(1) で解放（LRUキャッシュには残るため戻っても即表示）
+        keep_start = max(0, first_vis - 3)
+        keep_end = min(len(self.page_widgets) - 1, last_vis + 3)
+        to_release = [i for i in self._loaded_page_indices if i < keep_start or i > keep_end]
+        for i in to_release:
+            if 0 <= i < len(self.page_widgets):
+                self.page_widgets[i].release_pixmap()
+            self._loaded_page_indices.discard(i)
+
+        if center_page != self.current_page:
+            self.current_page = center_page
+            self._update_status_bar()
+            self._highlight_current_toc_item()
+
+    def _ensure_page_rendered(
+        self,
+        page_index: int,
+        z_key: float,
+        dpr: float,
+        priority: int,
+        request_render: bool = True,
+    ):
+        widget = self.page_widgets[page_index]
+        if widget.has_pixmap():
+            self._loaded_page_indices.add(page_index)
+            return
+        cached = self._pixmap_cache.get((page_index, z_key, self.rotation, dpr))
+        if cached is not None:
+            widget.set_rendered_pixmap(cached)
+            self._loaded_page_indices.add(page_index)
+            return
+        if not request_render:
+            return
+        self._render_worker.request_page(
+            self._doc_id,
+            self._render_generation,
+            page_index,
+            self.zoom,
+            self.rotation,
+            dpr,
+            priority=priority,
+        )
+
+    def _prefetch_page(self, page_index: int, z_key: float, dpr: float):
+        if self._pixmap_cache.get((page_index, z_key, self.rotation, dpr)) is not None:
+            return
+        self._render_worker.request_page(
+            self._doc_id,
+            self._render_generation,
+            page_index,
+            self.zoom,
+            self.rotation,
+            dpr,
+            priority=1,
+        )
+
+    def _on_page_rendered(
+        self,
+        doc_id: int,
+        generation: int,
+        page_index: int,
+        zoom: float,
+        rotation: int,
+        dpr: float,
+        qimg: QImage,
+    ):
+        if doc_id != self._doc_id or generation != self._render_generation:
+            return
+        if not self.doc or page_index < 0 or page_index >= len(self.page_widgets):
+            return
+
+        pixmap = QPixmap.fromImage(qimg)
+        pixmap.setDevicePixelRatio(qimg.devicePixelRatio())
+        self._pixmap_cache.put((page_index, round(zoom, 4), rotation, round(dpr, 2)), pixmap)
+
+        widget = self.page_widgets[page_index]
+        if widget.isVisible():
+            widget.set_rendered_pixmap(pixmap)
+            self._loaded_page_indices.add(page_index)
+
+    # ---------------- ページ移動・ズーム・回転 ----------------
+
+    def _scroll_to_page_index(self, target_index: int):
+        if 0 <= target_index < len(self.page_y_tops):
+            y_pos = self.page_y_tops[target_index]
+            self.scroll_area.verticalScrollBar().setValue(max(0, y_pos - 12))
+
+    def jump_to_page(self, page_num: int):
+        if not self.doc or not self.page_widgets:
+            return
+
+        target_index = page_num - 1
+        if not (0 <= target_index < len(self.page_widgets)):
+            return
+
+        self.current_page = target_index
+
+        if self.is_single_page_mode:
+            self.update_page_visibility()
+            if self.auto_fit_mode == "width":
+                self.fit_to_width(auto=True)
+            else:
+                self.fit_to_page(auto=True)
+            self.scroll_area.verticalScrollBar().setValue(0)
+            self.scroll_area.horizontalScrollBar().setValue(0)
+        else:
+            self._scroll_to_page_index(target_index)
+
+        self._update_status_bar()
+        self._highlight_current_toc_item()
+
+    def next_page(self):
+        if not self.doc:
+            return
+        if self.current_page + 1 < self.doc.page_count:
+            self.jump_to_page(self.current_page + 2)
+
+    def prev_page(self):
+        if not self.doc:
+            return
+        if self.current_page > 0:
+            self.jump_to_page(self.current_page)
+
+    def _apply_manual_zoom(
+        self,
+        new_zoom: float,
+        anchor_pos: QPointF | None = None,
+        defer_render: bool = False,
+    ):
+        if not self.doc or self.doc.is_closed:
+            return
+        clamped = max(MIN_ZOOM, min(MAX_ZOOM, new_zoom))
+        self.auto_fit_mode = None
+        self._sync_fit_action_states()
+        if abs(clamped - self.zoom) < 1e-4:
+            self._sync_zoom_display()
+            return
+        self.zoom = clamped
+        self.apply_transformations(
+            keep_preview=True,
+            preserve_anchor=True,
+            anchor_pos=anchor_pos,
+            defer_render=defer_render,
+        )
+
+    def zoom_in(
+        self,
+        checked: bool = False,
+        anchor_pos: QPointF | None = None,
+        defer_render: bool = False,
+    ):
+        self._apply_manual_zoom(
+            self.zoom * 1.2,
+            anchor_pos=anchor_pos,
+            defer_render=defer_render,
+        )
+
+    def zoom_out(
+        self,
+        checked: bool = False,
+        anchor_pos: QPointF | None = None,
+        defer_render: bool = False,
+    ):
+        self._apply_manual_zoom(
+            self.zoom / 1.2,
+            anchor_pos=anchor_pos,
+            defer_render=defer_render,
+        )
+
+    def actual_size(self):
+        self._apply_manual_zoom(1.0)
+
+    def fit_to_width(self, auto: bool = False):
+        if not self.doc or self.doc.is_closed or not self.page_base_rects:
+            return
+        if not auto:
+            self.auto_fit_mode = "width"
+            self._sync_fit_action_states()
+
+        base_w, _ = self._compute_logical_page_size(self.current_page, 1.0, self.rotation)
+        viewport_width = max(100, self.scroll_area.viewport().width() - 44)
+        new_zoom = max(MIN_ZOOM, min(MAX_ZOOM, viewport_width / max(1, base_w)))
+        self.zoom = new_zoom
+        self.apply_transformations(keep_preview=True, preserve_anchor=not auto)
+
+    def fit_to_page(self, auto: bool = False):
+        if not self.doc or self.doc.is_closed or not self.page_base_rects:
+            return
+        if not auto:
+            self.auto_fit_mode = "page"
+            self._sync_fit_action_states()
+
+        base_w, base_h = self._compute_logical_page_size(self.current_page, 1.0, self.rotation)
+        viewport_width = max(100, self.scroll_area.viewport().width() - 44)
+        viewport_height = max(100, self.scroll_area.viewport().height() - 44)
+        new_zoom = min(viewport_width / max(1, base_w), viewport_height / max(1, base_h))
+        self.zoom = max(MIN_ZOOM, min(MAX_ZOOM, new_zoom))
+        self.apply_transformations(keep_preview=True, preserve_anchor=not auto)
+
+    def rotate_cw(self):
+        if not self.doc:
+            return
+        self.rotation = (self.rotation + 90) % 360
+        if self.auto_fit_mode == "width":
+            self.fit_to_width(auto=True)
+        elif self.auto_fit_mode == "page":
+            self.fit_to_page(auto=True)
+        else:
+            self.apply_transformations(keep_preview=False)
+
+    def rotate_ccw(self):
+        if not self.doc:
+            return
+        self.rotation = (self.rotation - 90) % 360
+        if self.auto_fit_mode == "width":
+            self.fit_to_width(auto=True)
+        elif self.auto_fit_mode == "page":
+            self.fit_to_page(auto=True)
+        else:
+            self.apply_transformations(keep_preview=False)
+
+    # ---------------- ページ内文字検索 ----------------
+
+    def toggle_search_bar(self, checked: bool):
+        if checked:
+            self.search_bar.setVisible(True)
+            self.search_visibility_changed.emit(True)
+            self.search_input.setFocus()
+            self.search_input.selectAll()
+        else:
+            self.close_search_bar()
+
+    def close_search_bar(self):
+        self.search_bar.setVisible(False)
+        self.search_visibility_changed.emit(False)
+        self._clear_search_state()
+        if self.doc:
+            self.scroll_area.setFocus()
+
+    def _clear_search_state(self):
+        self._search_gen += 1
+        self._search_query = ""
+        self._search_matches.clear()
+        self._search_by_page.clear()
+        self._search_index = -1
+        self._active_search_page = -1
+        if hasattr(self, "search_count_label"):
+            self.search_count_label.setText("")
+        for p_idx in self._highlighted_pages:
+            if 0 <= p_idx < len(self.page_widgets):
+                self.page_widgets[p_idx].set_highlights([])
+        self._highlighted_pages.clear()
+
+    def _on_search_text_changed(self, text: str):
+        if not text.strip():
+            self._clear_search_state()
+
+    def _on_search_enter(self):
+        query = self.search_input.text().strip()
+        if not query or not self.doc:
+            self._clear_search_state()
+            return
+        if query != self._search_query:
+            self._execute_search(query)
+        else:
+            self.search_next()
+
+    def _execute_search(self, query: str):
+        self._clear_search_state()
+        self._search_query = query
+        search_gen = self._search_gen
+
+        if not self.doc or self.doc.is_closed:
+            return
+
+        total_pages = self.doc.page_count
+        for page_idx in range(total_pages):
+            if search_gen != self._search_gen or not self.doc or self.doc.is_closed:
+                return
+            page = self.doc.load_page(page_idx)
+            rects = page.search_for(query)
+            if rects:
+                page_entries = self._search_by_page.setdefault(page_idx, [])
+                for r in rects:
+                    match_idx = len(self._search_matches)
+                    self._search_matches.append((page_idx, r))
+                    page_entries.append((match_idx, r))
+            if total_pages > 80 and (page_idx + 1) % 50 == 0:
+                self.search_count_label.setText(f"検索中... ({page_idx + 1}/{total_pages})")
+                QApplication.processEvents()
+
+        if search_gen != self._search_gen or not self.doc or self.doc.is_closed:
+            return
+
+        if not self._search_matches:
+            self.search_count_label.setText("0 件")
+            return
+
+        # 全一致ページの通常ハイライトを初回のみ一括適用
+        for p_idx, entries in self._search_by_page.items():
+            if 0 <= p_idx < len(self.page_widgets):
+                self.page_widgets[p_idx].set_highlights([(rect, False) for _, rect in entries])
+                self._highlighted_pages.add(p_idx)
+
+        # 現在ページ以降で最初の一致箇所を選択
+        start_idx = 0
+        for idx, (p_idx, _) in enumerate(self._search_matches):
+            if p_idx >= self.current_page:
+                start_idx = idx
+                break
+        self._go_to_search_match(start_idx)
+
+    def search_next(self):
+        query = self.search_input.text().strip()
+        if not query or not self.doc:
+            return
+        if query != self._search_query:
+            self._execute_search(query)
+            return
+        if not self._search_matches:
+            return
+        next_idx = (self._search_index + 1) % len(self._search_matches)
+        self._go_to_search_match(next_idx)
+
+    def search_prev(self):
+        query = self.search_input.text().strip()
+        if not query or not self.doc:
+            return
+        if query != self._search_query:
+            self._execute_search(query)
+            return
+        if not self._search_matches:
+            return
+        prev_idx = (self._search_index - 1) % len(self._search_matches)
+        self._go_to_search_match(prev_idx)
+
+    def _go_to_search_match(self, match_index: int):
+        prev_page = self._active_search_page
+        self._search_index = match_index
+        total = len(self._search_matches)
+        self.search_count_label.setText(f"{match_index + 1} / {total}")
+
+        target_page, target_rect = self._search_matches[match_index]
+        self._active_search_page = target_page
+
+        # アクティブ変更のある最大 2 ページのみ O(1) でハイライト更新
+        pages_to_update = {target_page}
+        if prev_page >= 0 and prev_page != target_page:
+            pages_to_update.add(prev_page)
+
+        for p_idx in pages_to_update:
+            if 0 <= p_idx < len(self.page_widgets):
+                entries = self._search_by_page.get(p_idx, [])
+                self.page_widgets[p_idx].set_highlights(
+                    [(rect, idx == match_index) for idx, rect in entries]
+                )
+                if entries:
+                    self._highlighted_pages.add(p_idx)
+
+        if self.is_single_page_mode:
+            if target_page != self.current_page:
+                self.jump_to_page(target_page + 1)
+            widget = self.page_widgets[target_page]
+            wrect = widget.pdf_rect_to_widget_rect(target_rect)
+            vp_h = self.scroll_area.viewport().height()
+            self.scroll_area.verticalScrollBar().setValue(
+                max(0, int(widget.y() + wrect.center().y() - vp_h * 0.5))
+            )
+        else:
+            widget = self.page_widgets[target_page]
+            wrect = widget.pdf_rect_to_widget_rect(target_rect)
+            vp_h = self.scroll_area.viewport().height()
+            target_y = self.page_y_tops[target_page] + wrect.center().y() - vp_h * 0.5
+            self.scroll_area.verticalScrollBar().setValue(max(0, int(target_y)))
+
+    # ---------------- 印刷機能（統合型プレビュー・範囲指定・カラー/モノクロ・両面対応） ----------------
+
+    def print_pdf(self):
+        if not self.doc or self.doc.is_closed:
+            return
+        dlg = PrintPreviewDialog(self, parent=self.window())
+        dlg.exec()
+
+    def _resolve_orientation(self, page_idx: int, orientation_mode: str) -> QPageLayout.Orientation:
+        if orientation_mode == "portrait":
+            return QPageLayout.Orientation.Portrait
+        if orientation_mode == "landscape":
+            return QPageLayout.Orientation.Landscape
+        pw, ph = self._compute_logical_page_size(page_idx, 1.0, self.rotation)
+        return QPageLayout.Orientation.Landscape if pw > ph else QPageLayout.Orientation.Portrait
+
+    def render_pages_to_printer(
+        self,
+        printer: QPrinter,
+        page_indices: list[int],
+        orientation_mode: str = "auto",
+        color_mode: str = "color",
+        show_progress: bool = True,
+        parent: QWidget | None = None,
+    ) -> bool:
+        if not self.doc or self.doc.is_closed or not page_indices:
+            return False
+
+        owner = parent or self
+        printer.setPageOrientation(self._resolve_orientation(page_indices[0], orientation_mode))
+
+        painter = QPainter()
+        if not painter.begin(printer):
+            QMessageBox.critical(owner, "印刷エラー", "プリンタの初期化に失敗しました。")
+            return False
+
+        progress = None
+        if show_progress:
+            progress = QProgressDialog("印刷を準備しています...", "キャンセル", 0, len(page_indices), owner)
+            progress.setWindowTitle("印刷中")
+            progress.setWindowModality(Qt.WindowModality.WindowModal)
+            progress.setMinimumDuration(300)
+            apply_windows_light_titlebar(progress)
+
+        # プレビューは画面用の 100 DPI で高速化、実印刷は 300 DPI で高精細出力
+        dpi = min(max(printer.resolution(), 150), 300) if show_progress else 100
+        base_scale = dpi / 72.0
+        use_gray = (color_mode == "grayscale")
+        completed = True
+
+        try:
+            for step, page_idx in enumerate(page_indices):
+                if progress is not None:
+                    progress.setLabelText(f"印刷中... ({step + 1} / {len(page_indices)} ページ)")
+                    progress.setValue(step)
+                    QApplication.processEvents()
+                    if progress.wasCanceled():
+                        printer.abort()
+                        completed = False
+                        break
+
+                if step > 0:
+                    printer.setPageOrientation(self._resolve_orientation(page_idx, orientation_mode))
+                    printer.newPage()
+
+                page = self.doc.load_page(page_idx)
+                scale = base_scale
+                est = (page.rect.width * scale) * (page.rect.height * scale)
+                if est > MAX_RENDER_PIXELS:
+                    scale = (MAX_RENDER_PIXELS / max(1.0, page.rect.width * page.rect.height)) ** 0.5
+
+                mat = fitz.Matrix(scale, scale).prerotate(self.rotation)
+                if use_gray:
+                    pix = page.get_pixmap(matrix=mat, colorspace=fitz.csGRAY, alpha=False)
+                    qimg = QImage(
+                        pix.samples,
+                        pix.width,
+                        pix.height,
+                        pix.stride,
+                        QImage.Format.Format_Grayscale8,
+                    )
+                else:
+                    pix = page.get_pixmap(matrix=mat, alpha=False)
+                    qimg = QImage(
+                        pix.samples,
+                        pix.width,
+                        pix.height,
+                        pix.stride,
+                        QImage.Format.Format_RGB888,
+                    )
+
+                vp_rect = painter.viewport()
+                target_size = qimg.size()
+                target_size.scale(vp_rect.size(), Qt.AspectRatioMode.KeepAspectRatio)
+                offset_x = vp_rect.x() + (vp_rect.width() - target_size.width()) // 2
+                offset_y = vp_rect.y() + (vp_rect.height() - target_size.height()) // 2
+
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+                painter.drawImage(
+                    QRect(offset_x, offset_y, target_size.width(), target_size.height()),
+                    qimg,
+                )
+
+            if progress is not None and completed:
+                progress.setValue(len(page_indices))
+        except Exception as e:
+            completed = False
+            QMessageBox.critical(owner, "印刷エラー", f"印刷処理中にエラーが発生しました:\n{e}")
+        finally:
+            if painter.isActive():
+                painter.end()
+            if progress is not None:
+                progress.close()
+        return completed
+
+
+class PdfViewMiya(QMainWindow):
+    """タブ対応・高速軽量デスクトップPDFビューア メインウィンドウ"""
+
+    window_closed = pyqtSignal(object)
+
+    def __init__(self, window_manager=None):
+        super().__init__()
+        self.window_manager = window_manager
+        self.setWindowTitle(APP_NAME)
+        self.setWindowIcon(IconFactory.create_app_icon())
+        self.resize(1200, 800)
+        self.setAcceptDrops(True)
+
+        # 設定管理
+        self.settings = QSettings(ORG_NAME, APP_NAME)
+        self.is_updating_ui = False
+
+        self._ui_ready = False
+        self._init_ui()
+        self._ui_ready = True
+        self._update_document_actions_enabled(False)
+        self._update_recent_files_menu()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        apply_windows_light_titlebar(self)
+
+    def changeEvent(self, event):
+        if event.type() in (QEvent.Type.ActivationChange, QEvent.Type.WindowStateChange):
+            if hasattr(self, "_shortcut_popup") and not self.isActiveWindow():
+                self._shortcut_popup.hide()
+        super().changeEvent(event)
+
+    def moveEvent(self, event):
+        if hasattr(self, "_shortcut_popup") and self._shortcut_popup.isVisible():
+            self._shortcut_popup.hide()
+        super().moveEvent(event)
+
+    def hideEvent(self, event):
+        if hasattr(self, "_shortcut_popup") and self._shortcut_popup.isVisible():
+            self._shortcut_popup.hide()
+        super().hideEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            if hasattr(self, "_shortcut_popup") and self._shortcut_popup.isVisible():
+                self._shortcut_popup.hide()
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "_shortcut_popup") and self._shortcut_popup.isVisible():
+            self._shortcut_popup.hide()
+
+    def closeEvent(self, event):
+        if hasattr(self, "_shortcut_popup"):
+            self._shortcut_popup.hide()
+        while self.tab_widget.count() > 0:
+            self._dispose_tab(0)
+        self.window_closed.emit(self)
+        super().closeEvent(event)
+
+    def _init_ui(self):
+        self._init_menu()
+        self._init_toolbar()
+
+        # 中央エリア：ウェルカム画面 と タブビューア を切り替え
+        self.central_stack = QStackedWidget()
+        self.setCentralWidget(self.central_stack)
+
+        # ページ0: ウェルカム画面
+        self.welcome_widget = WelcomeWidget()
+        self.welcome_widget.open_requested.connect(self.open_pdf)
+        self.welcome_widget.associate_requested.connect(self.open_association_dialog)
+        self.central_stack.addWidget(self.welcome_widget)
+
+        # ページ1: 複数PDFタブコンテナ
+        self.tab_widget = QTabWidget()
+        self.tab_widget.setTabsClosable(True)
+        self.tab_widget.setMovable(True)
+        self.tab_widget.setDocumentMode(True)
+        self.tab_widget.setElideMode(Qt.TextElideMode.ElideMiddle)
+        self.tab_widget.setStyleSheet("""
+            QTabWidget::pane {
+                border: none;
+                background-color: #DCE3EC;
+            }
+            QTabBar {
+                background-color: #E8EEF5;
+                border-bottom: 1px solid #CBD5E1;
+                qproperty-drawBase: 0;
+            }
+            QTabBar::tab {
+                background-color: #E8EEF5;
+                color: #475569;
+                padding: 7px 14px 7px 14px;
+                margin-top: 3px;
+                margin-left: 2px;
+                border: 1px solid transparent;
+                border-bottom: none;
+                border-top-left-radius: 6px;
+                border-top-right-radius: 6px;
+                min-width: 110px;
+                max-width: 240px;
+                font-size: 12px;
+            }
+            QTabBar::tab:hover:!selected {
+                background-color: #F1F5F9;
+                color: #1E293B;
+            }
+            QTabBar::tab:selected {
+                background-color: #FFFFFF;
+                color: #0F172A;
+                font-weight: bold;
+                border-color: #CBD5E1;
+                border-top: 2px solid #0067C0;
+            }
+        """)
+        self.tab_widget.currentChanged.connect(self._on_tab_changed)
+        self.tab_widget.tabCloseRequested.connect(self.close_tab)
+        self.tab_widget.tabBar().installEventFilter(self)
+
+        # タブバー右端の「＋」ボタン（新規タブでPDFを開く）
+        self.new_tab_btn = QToolButton()
+        self.new_tab_btn.setIcon(IconFactory.get("plus", "#334155"))
+        self.new_tab_btn.setIconSize(QSize(15, 15))
+        self.new_tab_btn.setToolTip("新しいタブで PDF を開く (Ctrl+T / Ctrl+O)")
+        self.new_tab_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.new_tab_btn.setStyleSheet("""
+            QToolButton {
+                background-color: transparent;
+                border: 1px solid transparent;
+                border-radius: 5px;
+                padding: 4px 6px;
+                margin: 2px 6px 2px 2px;
+            }
+            QToolButton:hover {
+                background-color: #FFFFFF;
+                border-color: #CBD5E1;
+            }
+            QToolButton:pressed {
+                background-color: #E2E8F0;
+            }
+        """)
+        self.new_tab_btn.clicked.connect(self.open_pdf)
+        self.tab_widget.setCornerWidget(self.new_tab_btn, Qt.Corner.TopRightCorner)
+
+        self.central_stack.addWidget(self.tab_widget)
+        self.central_stack.setCurrentIndex(0)
+
+        self._init_status_bar()
+
     def _init_status_bar(self):
         status = QStatusBar(self)
         self.setStatusBar(status)
@@ -2730,9 +4220,43 @@ class PdfViewMiya(QMainWindow):
         self.status_zoom_label.setStyleSheet("padding: 0 10px; color: #475569;")
         status.addPermanentWidget(self.status_zoom_label)
 
-        self.status_hint_label = QLabel("ドラッグで移動  |  Ctrl+ホイールで拡大縮小")
-        self.status_hint_label.setStyleSheet("padding: 0 10px; color: #64748B;")
+        self.status_hint_label = QLabel(
+            "ドラッグ: 移動  |  Ctrl+ホイール: 拡大縮小  |  Shift+ホイール: 横スクロール  |  ↑↓/Space: 縦スクロール  |  ←→: ページ移動"
+        )
+        self.status_hint_label.setStyleSheet("padding: 0 8px; color: #475569; font-size: 11px;")
         status.addPermanentWidget(self.status_hint_label)
+
+        self.shortcut_hint_btn = QToolButton()
+        self.shortcut_hint_btn.setText("ショートカット")
+        self.shortcut_hint_btn.setIcon(IconFactory.get("help", "#0067C0"))
+        self.shortcut_hint_btn.setIconSize(QSize(14, 14))
+        self.shortcut_hint_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.shortcut_hint_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.shortcut_hint_btn.setToolTip("マウスポインタを重ねると早見表を表示 / クリックでヘルプを開く (F1)")
+        self.shortcut_hint_btn.setStyleSheet("""
+            QToolButton {
+                background-color: transparent;
+                color: #0056A3;
+                border: 1px solid transparent;
+                border-radius: 4px;
+                padding: 1px 8px;
+                margin-right: 4px;
+                font-size: 11px;
+            }
+            QToolButton:hover {
+                background-color: #EBF4FF;
+                border-color: #BFDBFE;
+            }
+            QToolButton:pressed {
+                background-color: #DBEAFE;
+            }
+        """)
+        self.shortcut_hint_btn.clicked.connect(self._on_shortcut_button_clicked)
+        self.shortcut_hint_btn.installEventFilter(self)
+        status.addPermanentWidget(self.shortcut_hint_btn)
+
+        self._shortcut_popup = ShortcutQuickPopup(self)
+        self._shortcut_popup.open_help_requested.connect(self.show_shortcuts)
 
     def _init_toolbar(self):
         self.toolbar = QToolBar("Main Toolbar")
@@ -2867,8 +4391,8 @@ class PdfViewMiya(QMainWindow):
         # ファイルメニュー
         file_menu = menubar.addMenu("ファイル(&F)")
 
-        open_action = QAction(IconFactory.get("open"), "開く(&O)...", self)
-        open_action.setShortcut(QKeySequence.StandardKey.Open)
+        open_action = QAction(IconFactory.get("open"), "開く / 新しいタブ(&O)...", self)
+        open_action.setShortcuts([QKeySequence.StandardKey.Open, QKeySequence("Ctrl+T")])
         open_action.triggered.connect(self.open_pdf)
         file_menu.addAction(open_action)
 
@@ -2887,9 +4411,9 @@ class PdfViewMiya(QMainWindow):
 
         file_menu.addSeparator()
 
-        self.close_doc_action = QAction("ファイルを閉じる(&C)", self)
+        self.close_doc_action = QAction("現在のタブを閉じる(&C)", self)
         self.close_doc_action.setShortcut("Ctrl+W")
-        self.close_doc_action.triggered.connect(self.close_document)
+        self.close_doc_action.triggered.connect(self.close_current_tab)
         file_menu.addAction(self.close_doc_action)
 
         exit_action = QAction("終了(&X)", self)
@@ -2899,6 +4423,18 @@ class PdfViewMiya(QMainWindow):
 
         # 表示メニュー
         view_menu = menubar.addMenu("表示(&V)")
+        next_tab_action = QAction("次のタブへ切り替え", self)
+        next_tab_action.setShortcut("Ctrl+Tab")
+        next_tab_action.triggered.connect(self.next_tab)
+        view_menu.addAction(next_tab_action)
+
+        prev_tab_action = QAction("前のタブへ切り替え", self)
+        prev_tab_action.setShortcut("Ctrl+Shift+Tab")
+        prev_tab_action.triggered.connect(self.prev_tab)
+        view_menu.addAction(prev_tab_action)
+
+        view_menu.addSeparator()
+
         fullscreen_action = QAction("フルスクリーン切り替え", self)
         fullscreen_action.setShortcut("F11")
         fullscreen_action.triggered.connect(self.toggle_fullscreen)
@@ -2922,6 +4458,7 @@ class PdfViewMiya(QMainWindow):
         help_menu.addAction(readme_action)
 
         shortcut_action = QAction("ショートカット一覧", self)
+        shortcut_action.setShortcuts([QKeySequence("F1"), QKeySequence("Ctrl+/")])
         shortcut_action.triggered.connect(self.show_shortcuts)
         help_menu.addAction(shortcut_action)
 
@@ -2930,6 +4467,80 @@ class PdfViewMiya(QMainWindow):
         about_action = QAction("バージョン情報", self)
         about_action.triggered.connect(self.show_about)
         help_menu.addAction(about_action)
+
+    # ---------------- タブ管理 ----------------
+
+    def _active_tab(self) -> PdfTabView | None:
+        widget = self.tab_widget.currentWidget()
+        return widget if isinstance(widget, PdfTabView) else None
+
+    def _find_tab_by_path(self, norm_path: str) -> int:
+        target = os.path.normcase(norm_path)
+        for i in range(self.tab_widget.count()):
+            tab = self.tab_widget.widget(i)
+            if isinstance(tab, PdfTabView) and tab.file_path:
+                if os.path.normcase(tab.file_path) == target:
+                    return i
+        return -1
+
+    def _dispose_tab(self, index: int):
+        tab = self.tab_widget.widget(index)
+        self.tab_widget.removeTab(index)
+        if isinstance(tab, PdfTabView):
+            tab.cleanup()
+            tab.deleteLater()
+
+    def close_tab(self, index: int):
+        if index < 0 or index >= self.tab_widget.count():
+            return
+        self._dispose_tab(index)
+        if self.tab_widget.count() == 0:
+            self.central_stack.setCurrentIndex(0)
+            self._sync_ui_from_active_tab()
+
+    def close_current_tab(self):
+        idx = self.tab_widget.currentIndex()
+        if idx >= 0:
+            self.close_tab(idx)
+
+    def close_document(self):
+        self.close_current_tab()
+
+    def next_tab(self):
+        cnt = self.tab_widget.count()
+        if cnt > 1:
+            self.tab_widget.setCurrentIndex((self.tab_widget.currentIndex() + 1) % cnt)
+
+    def prev_tab(self):
+        cnt = self.tab_widget.count()
+        if cnt > 1:
+            self.tab_widget.setCurrentIndex((self.tab_widget.currentIndex() - 1) % cnt)
+
+    def _on_tab_changed(self, index: int):
+        self._sync_ui_from_active_tab()
+        tab = self._active_tab()
+        if tab is not None and tab.doc is not None:
+            tab.scroll_area.setFocus()
+
+    def _on_tab_state_changed(self, tab: PdfTabView):
+        if tab is self._active_tab():
+            self._sync_ui_from_active_tab()
+
+    def _on_tab_search_visibility_changed(self, tab: PdfTabView, visible: bool):
+        if tab is self._active_tab():
+            self.search_action.blockSignals(True)
+            self.search_action.setChecked(visible)
+            self.search_action.blockSignals(False)
+
+    def _on_tab_toc_visibility_changed(self, tab: PdfTabView, visible: bool):
+        if tab is self._active_tab():
+            self.toc_action.blockSignals(True)
+            self.toc_action.setChecked(visible)
+            self.toc_action.blockSignals(False)
+
+    def _on_tab_escape_requested(self):
+        if hasattr(self, "_shortcut_popup") and self._shortcut_popup.isVisible():
+            self._shortcut_popup.hide()
 
     def _update_document_actions_enabled(self, enabled: bool):
         for act in (
@@ -2954,38 +4565,259 @@ class PdfViewMiya(QMainWindow):
         self.page_spinbox.setEnabled(enabled)
         self.zoom_combo.setEnabled(enabled)
 
-    def _sync_fit_action_states(self):
-        self.fit_width_action.setChecked(self.auto_fit_mode == "width")
-        self.fit_page_action.setChecked(self.auto_fit_mode == "page")
-
-    def _sync_zoom_display(self):
-        pct_text = f"{int(round(self.zoom * 100))}%"
-        self.zoom_combo.blockSignals(True)
-        self.zoom_combo.setCurrentText(pct_text)
-        self.zoom_combo.blockSignals(False)
-        self._update_status_bar()
-
-    def _update_status_bar(self):
-        if not self.doc or self.doc.is_closed or not self.page_base_rects:
+    def _sync_ui_from_active_tab(self):
+        tab = self._active_tab()
+        if tab is None or not tab.doc or tab.doc.is_closed or not tab.page_base_rects:
+            self._update_document_actions_enabled(False)
+            self.is_updating_ui = True
+            self.page_spinbox.setMinimum(1)
+            self.page_spinbox.setMaximum(1)
+            self.page_spinbox.setSuffix(" / 1")
+            self.page_spinbox.setValue(1)
+            self.zoom_combo.setCurrentText(f"{int(round(DEFAULT_ZOOM * 100))}%")
+            self.is_updating_ui = False
+            for act in (
+                self.toc_action,
+                self.single_page_action,
+                self.fit_width_action,
+                self.fit_page_action,
+                self.search_action,
+            ):
+                act.blockSignals(True)
+                act.setChecked(False)
+                act.blockSignals(False)
+            self.setWindowTitle(APP_NAME)
             self.status_file_label.setText("ファイルが開かれていません")
             self.status_file_label.setToolTip("")
             self.status_paper_label.setText("")
             self.status_zoom_label.setText("")
             return
 
-        file_name = os.path.basename(self.file_path) if self.file_path else "無題"
+        self._update_document_actions_enabled(True)
+        self.is_updating_ui = True
+        self.page_spinbox.setMinimum(1)
+        self.page_spinbox.setMaximum(tab.doc.page_count)
+        self.page_spinbox.setSuffix(f" / {tab.doc.page_count}")
+        self.page_spinbox.setValue(tab.current_page + 1)
+        self.zoom_combo.setCurrentText(f"{int(round(tab.zoom * 100))}%")
+        self.is_updating_ui = False
+
+        self.toc_action.blockSignals(True)
+        self.toc_action.setChecked(tab.toc_panel.isVisible())
+        self.toc_action.blockSignals(False)
+
+        self.single_page_action.blockSignals(True)
+        self.single_page_action.setChecked(tab.is_single_page_mode)
+        self.single_page_action.blockSignals(False)
+
+        self.fit_width_action.blockSignals(True)
+        self.fit_width_action.setChecked(tab.auto_fit_mode == "width")
+        self.fit_width_action.blockSignals(False)
+
+        self.fit_page_action.blockSignals(True)
+        self.fit_page_action.setChecked(tab.auto_fit_mode == "page")
+        self.fit_page_action.blockSignals(False)
+
+        self.search_action.blockSignals(True)
+        self.search_action.setChecked(tab.search_bar.isVisible())
+        self.search_action.blockSignals(False)
+
+        file_name = os.path.basename(tab.file_path) if tab.file_path else "無題"
+        self.setWindowTitle(f"{file_name} - {APP_NAME}")
         self.status_file_label.setText(
-            f"{file_name}  ({self.current_page + 1} / {self.doc.page_count} ページ)"
+            f"{file_name}  ({tab.current_page + 1} / {tab.doc.page_count} ページ)"
         )
-        self.status_file_label.setToolTip(self.file_path or "")
+        self.status_file_label.setToolTip(tab.file_path or "")
 
-        rect = self.page_base_rects[self.current_page]
+        rect = tab.page_base_rects[tab.current_page]
         self.status_paper_label.setText(
-            format_paper_size(rect.width, rect.height, self.rotation)
+            format_paper_size(rect.width, rect.height, tab.rotation)
         )
 
-        rot_text = f"  |  回転 {self.rotation}°" if self.rotation else ""
-        self.status_zoom_label.setText(f"{int(round(self.zoom * 100))}%{rot_text}")
+        rot_text = f"  |  回転 {tab.rotation}°" if tab.rotation else ""
+        self.status_zoom_label.setText(f"{int(round(tab.zoom * 100))}%{rot_text}")
+
+    # ---------------- PDFを開く（タブ追加） ----------------
+
+    def open_pdf(self):
+        last_dir = str(self.settings.value("last_dir", ""))
+        file_paths, _ = QFileDialog.getOpenFileNames(
+            self, "PDFを開く（複数選択可）", last_dir, "PDF Files (*.pdf)"
+        )
+        if file_paths:
+            self.load_pdfs(file_paths)
+
+    def load_pdfs(self, file_paths: list[str]):
+        for path in file_paths:
+            self.load_pdf(path)
+
+    def load_pdf(self, file_path: str) -> bool:
+        norm_path = normalize_file_arg(file_path)
+        if not norm_path:
+            QMessageBox.warning(self, "エラー", f"ファイルが見つかりません:\n{file_path}")
+            return False
+
+        # すでに開いているタブがあればそのまま切り替える
+        existing_idx = self._find_tab_by_path(norm_path)
+        if existing_idx >= 0:
+            self.central_stack.setCurrentIndex(1)
+            self.tab_widget.setCurrentIndex(existing_idx)
+            return True
+
+        # 検証・認証してから新規タブを作成する（安全設計）
+        new_doc = None
+        password_used = ""
+        try:
+            new_doc = fitz.open(norm_path)
+            if new_doc.needs_pass:
+                authenticated = False
+                while True:
+                    pwd, ok = QInputDialog.getText(
+                        self,
+                        "パスワード保護されたPDF",
+                        f"「{os.path.basename(norm_path)}」を開くにはパスワードが必要です:",
+                        QLineEdit.EchoMode.Password,
+                    )
+                    if not ok:
+                        new_doc.close()
+                        return False
+                    if new_doc.authenticate(pwd):
+                        password_used = pwd
+                        authenticated = True
+                        break
+                    QMessageBox.warning(self, "認証エラー", "パスワードが正しくありません。もう一度入力してください。")
+                if not authenticated:
+                    new_doc.close()
+                    return False
+
+            if new_doc.page_count <= 0:
+                new_doc.close()
+                QMessageBox.warning(self, "エラー", "このPDFには表示可能なページがありません。")
+                return False
+
+            base_rects = [fitz.Rect(new_doc.load_page(i).rect) for i in range(new_doc.page_count)]
+        except Exception as e:
+            if new_doc is not None:
+                try:
+                    new_doc.close()
+                except Exception:
+                    pass
+            QMessageBox.critical(self, "エラー", f"PDFの読み込みに失敗しました:\n{e}")
+            return False
+
+        tab = PdfTabView(self.tab_widget)
+        tab.state_changed.connect(lambda t=tab: self._on_tab_state_changed(t))
+        tab.search_visibility_changed.connect(
+            lambda vis, t=tab: self._on_tab_search_visibility_changed(t, vis)
+        )
+        tab.toc_visibility_changed.connect(
+            lambda vis, t=tab: self._on_tab_toc_visibility_changed(t, vis)
+        )
+        tab.escape_requested.connect(self._on_tab_escape_requested)
+
+        label = os.path.basename(norm_path)
+        idx = self.tab_widget.addTab(tab, label)
+        self.tab_widget.setTabToolTip(idx, norm_path)
+        self.central_stack.setCurrentIndex(1)
+        self.tab_widget.setCurrentIndex(idx)
+
+        tab.set_document(norm_path, new_doc, password_used, base_rects)
+        self._add_recent_file(norm_path)
+        self._sync_ui_from_active_tab()
+        tab.scroll_area.setFocus()
+        return True
+
+    # ---------------- アクティブタブへの操作委譲 ----------------
+
+    def toggle_toc(self, checked: bool):
+        tab = self._active_tab()
+        if tab is not None:
+            tab.toggle_toc(checked)
+
+    def toggle_single_page(self, checked: bool):
+        tab = self._active_tab()
+        if tab is not None:
+            tab.toggle_single_page(checked)
+
+    def jump_to_page(self, page_num: int):
+        if self.is_updating_ui:
+            return
+        tab = self._active_tab()
+        if tab is not None:
+            tab.jump_to_page(page_num)
+
+    def next_page(self):
+        tab = self._active_tab()
+        if tab is not None:
+            tab.next_page()
+
+    def prev_page(self):
+        tab = self._active_tab()
+        if tab is not None:
+            tab.prev_page()
+
+    def zoom_in(self, checked: bool = False):
+        tab = self._active_tab()
+        if tab is not None:
+            tab.zoom_in()
+
+    def zoom_out(self, checked: bool = False):
+        tab = self._active_tab()
+        if tab is not None:
+            tab.zoom_out()
+
+    def actual_size(self):
+        tab = self._active_tab()
+        if tab is not None:
+            tab.actual_size()
+
+    def _on_zoom_combo_selected(self, index: int):
+        tab = self._active_tab()
+        if tab is not None and 0 <= index < len(ZOOM_PRESETS):
+            tab._apply_manual_zoom(ZOOM_PRESETS[index] / 100.0)
+            tab.scroll_area.setFocus()
+
+    def _on_zoom_combo_entered(self):
+        tab = self._active_tab()
+        if tab is None:
+            return
+        text = self.zoom_combo.currentText().replace("%", "").strip()
+        try:
+            pct = float(text)
+            tab._apply_manual_zoom(pct / 100.0)
+        except ValueError:
+            self._sync_ui_from_active_tab()
+        tab.scroll_area.setFocus()
+
+    def fit_to_width(self):
+        tab = self._active_tab()
+        if tab is not None:
+            tab.fit_to_width()
+
+    def fit_to_page(self):
+        tab = self._active_tab()
+        if tab is not None:
+            tab.fit_to_page()
+
+    def rotate_cw(self):
+        tab = self._active_tab()
+        if tab is not None:
+            tab.rotate_cw()
+
+    def rotate_ccw(self):
+        tab = self._active_tab()
+        if tab is not None:
+            tab.rotate_ccw()
+
+    def toggle_search_bar(self, checked: bool):
+        tab = self._active_tab()
+        if tab is not None:
+            tab.toggle_search_bar(checked)
+
+    def print_pdf(self):
+        tab = self._active_tab()
+        if tab is not None:
+            tab.print_pdf()
 
     # ---------------- 最近開いたファイル ----------------
 
@@ -3056,14 +4888,11 @@ class PdfViewMiya(QMainWindow):
             QMessageBox.warning(self, "エラー", "PDFファイルのみ対応しています。")
             return
 
-        self.load_pdf(pdf_paths[0])
-        if len(pdf_paths) > 1 and self.window_manager is not None:
-            for extra_path in pdf_paths[1:]:
-                self.window_manager.open_file(extra_path)
-        elif non_pdf_found:
+        self.load_pdfs(pdf_paths)
+        if non_pdf_found:
             self.statusBar().showMessage("PDF以外のファイルはスキップしました。", 4000)
 
-    # ---------------- ヘルプ・設定ダイアログ ----------------
+    # ---------------- ヘルプ・設定ダイアログ・イベントフィルター ----------------
 
     def open_association_dialog(self):
         dlg = AssociationDialog(self)
@@ -3080,997 +4909,39 @@ class PdfViewMiya(QMainWindow):
         dlg.exec()
 
     def show_shortcuts(self):
+        self._shortcut_popup.hide()
         dlg = HelpDialog(initial_tab=1, parent=self)
         dlg.exec()
+
+    def _on_shortcut_button_clicked(self):
+        self.show_shortcuts()
 
     def show_about(self):
         dlg = HelpDialog(initial_tab=2, parent=self)
         dlg.exec()
 
-    # ---------------- イベントフィルター ----------------
-
     def eventFilter(self, obj, event):
         if not getattr(self, "_ui_ready", False):
             return super().eventFilter(obj, event)
 
-        # 検索ボックスでの Esc / Shift+Enter ハンドリング
-        if obj is self.search_input and event.type() == QEvent.Type.KeyPress:
-            if event.key() == Qt.Key.Key_Escape:
-                self.close_search_bar()
-                return True
-            if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-                if QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier:
-                    self.search_prev()
-                    return True
-
-        # ビューポートに対するマウス＆ホイール操作（二重処理防止のため viewport のみ）
-        if obj is self.scroll_area.viewport():
+        # ステータスバーの「ショートカット」ボタン上にポインタが来たときだけ早見表を表示
+        if obj is self.shortcut_hint_btn:
             etype = event.type()
-            if etype == QEvent.Type.Wheel:
-                return self._handle_wheel_event(event)
-            elif etype == QEvent.Type.MouseButtonPress:
-                if event.button() == Qt.MouseButton.LeftButton:
-                    self.is_panning = True
-                    self.last_mouse_global_pos = event.globalPosition()
-                    self.scroll_area.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
-                    self.scroll_area.setFocus()
-                    return True
-            elif etype == QEvent.Type.MouseMove:
-                if self.is_panning and self.last_mouse_global_pos is not None:
-                    curr = event.globalPosition()
-                    delta = curr - self.last_mouse_global_pos
-                    h_bar = self.scroll_area.horizontalScrollBar()
-                    v_bar = self.scroll_area.verticalScrollBar()
-                    h_bar.setValue(int(h_bar.value() - delta.x()))
-                    v_bar.setValue(int(v_bar.value() - delta.y()))
-                    self.last_mouse_global_pos = curr
-                    return True
-            elif etype == QEvent.Type.MouseButtonRelease:
-                if event.button() == Qt.MouseButton.LeftButton and self.is_panning:
-                    self.is_panning = False
-                    self.last_mouse_global_pos = None
-                    self.scroll_area.viewport().setCursor(Qt.CursorShape.OpenHandCursor)
-                    return True
+            if etype == QEvent.Type.Enter:
+                self._shortcut_popup.show_above(self.shortcut_hint_btn)
+            elif etype == QEvent.Type.Leave:
+                self._shortcut_popup.schedule_hide()
+            return super().eventFilter(obj, event)
 
-        # キーボード操作（scroll_area 側で1回だけ処理）
-        if obj is self.scroll_area and event.type() == QEvent.Type.KeyPress:
-            return self._handle_key_press(event)
+        # タブバーの中クリックで対象タブを閉じる
+        if obj is self.tab_widget.tabBar() and event.type() == QEvent.Type.MouseButtonRelease:
+            if event.button() == Qt.MouseButton.MiddleButton:
+                tab_idx = self.tab_widget.tabBar().tabAt(event.position().toPoint())
+                if tab_idx >= 0:
+                    self.close_tab(tab_idx)
+                    return True
 
         return super().eventFilter(obj, event)
-
-    def _handle_wheel_event(self, event) -> bool:
-        if not self.doc:
-            return False
-
-        modifiers = QApplication.keyboardModifiers()
-        delta_y = event.angleDelta().y()
-        if delta_y == 0:
-            return False
-
-        if modifiers == Qt.KeyboardModifier.ControlModifier:
-            anchor = event.position()
-            if delta_y > 0:
-                self.zoom_in(anchor_pos=anchor)
-            else:
-                self.zoom_out(anchor_pos=anchor)
-            return True
-
-        if modifiers == Qt.KeyboardModifier.ShiftModifier:
-            h_bar = self.scroll_area.horizontalScrollBar()
-            h_bar.setValue(h_bar.value() - delta_y)
-            return True
-
-        if self.is_single_page_mode:
-            v_bar = self.scroll_area.verticalScrollBar()
-            now = time.monotonic()
-            if delta_y > 0 and v_bar.value() <= v_bar.minimum():
-                if now - self._last_wheel_page_turn >= 0.18:
-                    self._last_wheel_page_turn = now
-                    self.prev_page()
-                return True
-            if delta_y < 0 and v_bar.value() >= v_bar.maximum():
-                if now - self._last_wheel_page_turn >= 0.18:
-                    self._last_wheel_page_turn = now
-                    self.next_page()
-                return True
-
-        return False
-
-    def _handle_key_press(self, event) -> bool:
-        if not self.doc:
-            return False
-
-        key = event.key()
-        v_bar = self.scroll_area.verticalScrollBar()
-
-        if key == Qt.Key.Key_Escape and self.search_bar.isVisible():
-            self.close_search_bar()
-            return True
-
-        if key == Qt.Key.Key_Space:
-            modifiers = QApplication.keyboardModifiers()
-            if modifiers & Qt.KeyboardModifier.ShiftModifier:
-                if self.is_single_page_mode and v_bar.value() <= v_bar.minimum():
-                    self.prev_page()
-                else:
-                    v_bar.setValue(v_bar.value() - v_bar.pageStep())
-            else:
-                if self.is_single_page_mode and v_bar.value() >= v_bar.maximum():
-                    self.next_page()
-                else:
-                    v_bar.setValue(v_bar.value() + v_bar.pageStep())
-            return True
-
-        if key == Qt.Key.Key_Up:
-            v_bar.setValue(v_bar.value() - 150)
-            return True
-        if key == Qt.Key.Key_Down:
-            v_bar.setValue(v_bar.value() + 150)
-            return True
-        if key == Qt.Key.Key_Left:
-            self.prev_page()
-            return True
-        if key == Qt.Key.Key_Right:
-            self.next_page()
-            return True
-        if key == Qt.Key.Key_PageUp:
-            if self.is_single_page_mode or v_bar.value() <= v_bar.minimum():
-                self.prev_page()
-            else:
-                v_bar.setValue(v_bar.value() - v_bar.pageStep())
-            return True
-        if key == Qt.Key.Key_PageDown:
-            if self.is_single_page_mode or v_bar.value() >= v_bar.maximum():
-                self.next_page()
-            else:
-                v_bar.setValue(v_bar.value() + v_bar.pageStep())
-            return True
-        if key == Qt.Key.Key_Home:
-            self.page_spinbox.setValue(1)
-            return True
-        if key == Qt.Key.Key_End:
-            self.page_spinbox.setValue(self.doc.page_count)
-            return True
-
-        return False
-
-    # ---------------- PDF 読み込み・解放 ----------------
-
-    def open_pdf(self):
-        last_dir = str(self.settings.value("last_dir", ""))
-        file_path, _ = QFileDialog.getOpenFileName(
-            self, "PDFを開く", last_dir, "PDF Files (*.pdf)"
-        )
-        if file_path:
-            self.load_pdf(file_path)
-
-    def close_document(self):
-        self._close_current_document(clear_ui=True)
-
-    def _close_current_document(self, clear_ui: bool = True):
-        self._doc_id += 1
-        self._render_generation += 1
-        self._render_worker.close_document(self._doc_id)
-        self._pixmap_cache.clear()
-
-        if self.doc is not None:
-            try:
-                self.doc.close()
-            except Exception:
-                pass
-            self.doc = None
-
-        self.file_path = None
-        self._doc_password = ""
-        self.page_base_rects.clear()
-        self.page_y_tops.clear()
-        self.page_y_bottoms.clear()
-        self._toc_items_by_page.clear()
-        self._clear_search_state()
-
-        if clear_ui:
-            self._clear_page_widgets()
-            self.toc_tree.clear()
-            self.toc_panel.setVisible(False)
-            self.toc_action.setChecked(False)
-            self.close_search_bar()
-            self.setWindowTitle(APP_NAME)
-            self.is_updating_ui = True
-            self.page_spinbox.setMinimum(1)
-            self.page_spinbox.setMaximum(1)
-            self.page_spinbox.setSuffix(" / 1")
-            self.page_spinbox.setValue(1)
-            self.is_updating_ui = False
-            self._update_document_actions_enabled(False)
-            self.central_stack.setCurrentIndex(0)
-            self._update_status_bar()
-
-    def _clear_page_widgets(self):
-        while self.scroll_layout.count():
-            item = self.scroll_layout.takeAt(0)
-            w = item.widget()
-            if w is not None:
-                w.deleteLater()
-        self.page_widgets.clear()
-
-    def load_pdf(self, file_path: str) -> bool:
-        norm_path = normalize_file_arg(file_path)
-        if not norm_path:
-            QMessageBox.warning(self, "エラー", f"ファイルが見つかりません:\n{file_path}")
-            return False
-
-        # まず新しいPDFを開いて検証・認証してから既存ドキュメントを差し替える（安全設計）
-        new_doc = None
-        password_used = ""
-        try:
-            new_doc = fitz.open(norm_path)
-            if new_doc.needs_pass:
-                authenticated = False
-                while True:
-                    pwd, ok = QInputDialog.getText(
-                        self,
-                        "パスワード保護されたPDF",
-                        f"「{os.path.basename(norm_path)}」を開くにはパスワードが必要です:",
-                        QLineEdit.EchoMode.Password,
-                    )
-                    if not ok:
-                        new_doc.close()
-                        return False
-                    if new_doc.authenticate(pwd):
-                        password_used = pwd
-                        authenticated = True
-                        break
-                    QMessageBox.warning(self, "認証エラー", "パスワードが正しくありません。もう一度入力してください。")
-                if not authenticated:
-                    new_doc.close()
-                    return False
-
-            if new_doc.page_count <= 0:
-                new_doc.close()
-                QMessageBox.warning(self, "エラー", "このPDFには表示可能なページがありません。")
-                return False
-
-            # 全ページの基準Rectを初回に一度だけ高速キャッシュ
-            base_rects = [fitz.Rect(new_doc.load_page(i).rect) for i in range(new_doc.page_count)]
-        except Exception as e:
-            if new_doc is not None:
-                try:
-                    new_doc.close()
-                except Exception:
-                    pass
-            QMessageBox.critical(self, "エラー", f"PDFの読み込みに失敗しました:\n{e}")
-            return False
-
-        # 旧ドキュメントを閉じて切り替え
-        self._close_current_document(clear_ui=False)
-        self.doc = new_doc
-        self.file_path = norm_path
-        self._doc_password = password_used
-        self.page_base_rects = base_rects
-        self.zoom = DEFAULT_ZOOM
-        self.rotation = 0
-        self.current_page = 0
-        self.auto_fit_mode = None
-
-        self._doc_id += 1
-        self._render_generation += 1
-        self._render_worker.open_document(self._doc_id, norm_path, password_used)
-
-        self.setWindowTitle(f"{os.path.basename(norm_path)} - {APP_NAME}")
-        self.central_stack.setCurrentIndex(1)
-        self._update_document_actions_enabled(True)
-        self._sync_fit_action_states()
-
-        self.is_updating_ui = True
-        self.page_spinbox.setMinimum(1)
-        self.page_spinbox.setMaximum(self.doc.page_count)
-        self.page_spinbox.setSuffix(f" / {self.doc.page_count}")
-        self.page_spinbox.setValue(1)
-        self.is_updating_ui = False
-
-        self.close_search_bar()
-        self.load_toc()
-        self.setup_pages()
-        if self.is_single_page_mode:
-            self.fit_to_page(auto=True)
-        self._add_recent_file(norm_path)
-        self._sync_zoom_display()
-        self.scroll_area.verticalScrollBar().setValue(0)
-        self.scroll_area.horizontalScrollBar().setValue(0)
-        self.scroll_area.setFocus()
-        return True
-
-    # ---------------- 目次（TOC） ----------------
-
-    def load_toc(self):
-        self.toc_tree.clear()
-        self._toc_items_by_page.clear()
-        if not self.doc:
-            return
-
-        toc = self.doc.get_toc()
-        if not toc:
-            item = QTreeWidgetItem(["目次がありません"])
-            item.setFlags(Qt.ItemFlag.NoItemFlags)
-            item.setForeground(0, QColor("#94A3B8"))
-            self.toc_tree.addTopLevelItem(item)
-            return
-
-        items = {}
-        for level, title, page in toc:
-            item = QTreeWidgetItem([title])
-            if isinstance(page, int) and 1 <= page <= self.doc.page_count:
-                item.setData(0, Qt.ItemDataRole.UserRole, page)
-                self._toc_items_by_page.append((page - 1, item))
-
-            if level <= 1:
-                self.toc_tree.addTopLevelItem(item)
-            else:
-                parent_level = level - 1
-                while parent_level > 0 and parent_level not in items:
-                    parent_level -= 1
-                if parent_level in items:
-                    items[parent_level].addChild(item)
-                else:
-                    self.toc_tree.addTopLevelItem(item)
-            items[level] = item
-
-        self.toc_tree.expandAll()
-        self._highlight_current_toc_item()
-
-    def _highlight_current_toc_item(self):
-        if not self._toc_items_by_page or not self.toc_panel.isVisible():
-            return
-        active_item = None
-        for page_idx, item in self._toc_items_by_page:
-            if page_idx <= self.current_page:
-                active_item = item
-            else:
-                break
-        if active_item is not None and self.toc_tree.currentItem() is not active_item:
-            self.toc_tree.blockSignals(True)
-            self.toc_tree.setCurrentItem(active_item)
-            self.toc_tree.blockSignals(False)
-
-    def on_toc_clicked(self, item, column):
-        page = item.data(0, Qt.ItemDataRole.UserRole)
-        if isinstance(page, int) and 1 <= page <= (self.doc.page_count if self.doc else 0):
-            self.jump_to_page(page)
-
-    def toggle_toc(self, checked: bool):
-        self.toc_panel.setVisible(checked)
-        if checked:
-            self._highlight_current_toc_item()
-        if self.doc is not None and self.auto_fit_mode in ("width", "page"):
-            self._resize_timer.start()
-
-    def _on_splitter_moved(self, pos: int, index: int):
-        if self.doc is not None and self.auto_fit_mode in ("width", "page"):
-            self._resize_timer.start()
-
-    def _on_delayed_resize(self):
-        if not self.doc or self.doc.is_closed:
-            return
-        if self.auto_fit_mode == "width":
-            self.fit_to_width(auto=True)
-        elif self.auto_fit_mode == "page":
-            self.fit_to_page(auto=True)
-
-    # ---------------- ページレイアウト・変換 ----------------
-
-    def toggle_single_page(self, checked: bool):
-        self.is_single_page_mode = checked
-        if not self.doc:
-            return
-
-        self.update_page_visibility()
-        if checked:
-            if self.auto_fit_mode == "width":
-                self.fit_to_width(auto=True)
-            else:
-                self.fit_to_page(auto=True)
-            self.scroll_area.verticalScrollBar().setValue(0)
-            self.scroll_area.horizontalScrollBar().setValue(0)
-        else:
-            self.apply_transformations(keep_preview=False)
-            self._scroll_to_page_index(self.current_page)
-
-    def update_page_visibility(self):
-        for i, widget in enumerate(self.page_widgets):
-            widget.setVisible((not self.is_single_page_mode) or (i == self.current_page))
-
-    def setup_pages(self):
-        self._clear_page_widgets()
-        if not self.doc or self.doc.page_count == 0:
-            return
-
-        for i, rect in enumerate(self.page_base_rects):
-            pw = PdfPageWidget(i, rect)
-            self.scroll_layout.addWidget(pw)
-            self.page_widgets.append(pw)
-
-        self.update_page_visibility()
-        self.apply_transformations(keep_preview=False)
-
-    def _compute_logical_page_size(self, page_index: int, zoom: float, rotation: int) -> tuple[int, int]:
-        rect = self.page_base_rects[page_index]
-        if rotation % 180 != 0:
-            w, h = rect.height * zoom, rect.width * zoom
-        else:
-            w, h = rect.width * zoom, rect.height * zoom
-        return max(1, int(round(w))), max(1, int(round(h)))
-
-    def _capture_scroll_anchor(self, viewport_pos: QPointF | None) -> tuple[int, float, float, float, float] | None:
-        """ズーム前のアンカー（ページ番号とページ内相対座標）を記録する"""
-        if not self.page_widgets:
-            return None
-        vp = self.scroll_area.viewport()
-        if viewport_pos is None:
-            vx = vp.width() * 0.5
-            vy = vp.height() * 0.5
-        else:
-            vx = viewport_pos.x()
-            vy = viewport_pos.y()
-
-        content_x = self.scroll_area.horizontalScrollBar().value() + vx
-        content_y = self.scroll_area.verticalScrollBar().value() + vy
-
-        if self.is_single_page_mode:
-            idx = self.current_page
-        else:
-            idx = self._find_page_at_y(int(content_y))
-
-        if not (0 <= idx < len(self.page_widgets)):
-            return None
-        w = self.page_widgets[idx]
-        pw = max(1, w.width())
-        ph = max(1, w.height())
-        rel_x = (content_x - w.x()) / pw
-        rel_y = (content_y - w.y()) / ph
-        return (idx, rel_x, rel_y, vx, vy)
-
-    def _restore_scroll_anchor(self, anchor: tuple[int, float, float, float, float] | None):
-        if anchor is None or not self.page_widgets:
-            return
-        idx, rel_x, rel_y, vx, vy = anchor
-        if not (0 <= idx < len(self.page_widgets)):
-            return
-        w = self.page_widgets[idx]
-        target_content_x = w.x() + rel_x * w.width()
-        target_content_y = w.y() + rel_y * w.height()
-        self.scroll_area.horizontalScrollBar().setValue(int(round(target_content_x - vx)))
-        self.scroll_area.verticalScrollBar().setValue(int(round(target_content_y - vy)))
-
-    def apply_transformations(
-        self,
-        keep_preview: bool = True,
-        preserve_anchor: bool = False,
-        anchor_pos: QPointF | None = None,
-    ):
-        if not self.doc or self.doc.is_closed or not self.page_widgets:
-            return
-
-        anchor = self._capture_scroll_anchor(anchor_pos) if preserve_anchor else None
-
-        self._render_generation += 1
-        self._render_worker.set_render_generation(self._render_generation)
-
-        margins = self.scroll_layout.contentsMargins()
-        spacing = self.scroll_layout.spacing()
-        curr_y = margins.top()
-        self.page_y_tops = [0] * len(self.page_widgets)
-        self.page_y_bottoms = [0] * len(self.page_widgets)
-
-        dpr = round(self.devicePixelRatioF(), 2)
-        z_key = round(self.zoom, 4)
-
-        for i, widget in enumerate(self.page_widgets):
-            if self.is_single_page_mode and i != self.current_page:
-                widget.setFixedSize(0, 0)
-                widget.release_pixmap()
-                continue
-
-            w, h = self._compute_logical_page_size(i, self.zoom, self.rotation)
-            widget.setFixedSize(w, h)
-            self.page_y_tops[i] = curr_y
-            self.page_y_bottoms[i] = curr_y + h
-            curr_y += h + spacing
-
-            # キャッシュヒットなら即適用、未ヒットならズーム中プレビュー保持
-            cached = self._pixmap_cache.get((i, z_key, self.rotation, dpr))
-            widget.set_transform_state(self.zoom, self.rotation, keep_preview=keep_preview)
-            if cached is not None:
-                widget.set_rendered_pixmap(cached)
-
-        self.scroll_layout.activate()
-        self.scroll_widget.adjustSize()
-
-        if anchor is not None:
-            self._restore_scroll_anchor(anchor)
-
-        self._sync_zoom_display()
-        self.on_scroll()
-
-    # ---------------- 高速 O(log N) スクロール＆非同期レンダリング ----------------
-
-    def _find_page_at_y(self, y: int) -> int:
-        if not self.page_y_bottoms:
-            return 0
-        idx = bisect.bisect_left(self.page_y_bottoms, y)
-        return max(0, min(idx, len(self.page_widgets) - 1))
-
-    def on_scroll(self):
-        if not self.doc or self.doc.is_closed or not self.page_widgets:
-            return
-
-        dpr = round(self.devicePixelRatioF(), 2)
-        z_key = round(self.zoom, 4)
-
-        if self.is_single_page_mode:
-            if 0 <= self.current_page < len(self.page_widgets):
-                self._ensure_page_rendered(self.current_page, z_key, dpr, priority=0)
-                # 単一ページモードでも前後1ページを裏で先読みしておく（ページ送りが瞬時に！）
-                if self.current_page + 1 < len(self.page_widgets):
-                    self._prefetch_page(self.current_page + 1, z_key, dpr)
-                if self.current_page - 1 >= 0:
-                    self._prefetch_page(self.current_page - 1, z_key, dpr)
-            return
-
-        v_val = self.scroll_area.verticalScrollBar().value()
-        vp_h = self.scroll_area.viewport().height()
-        view_top = v_val
-        view_bottom = v_val + vp_h
-        center_y = v_val + vp_h // 2
-
-        first_vis = self._find_page_at_y(view_top)
-        last_vis = self._find_page_at_y(view_bottom)
-        center_page = self._find_page_at_y(center_y)
-
-        # 画面内ページを最優先描画
-        for i in range(first_vis, last_vis + 1):
-            self._ensure_page_rendered(i, z_key, dpr, priority=0)
-
-        # 前後2ページを先読み（プリフェッチ）
-        prefetch_start = max(0, first_vis - 2)
-        prefetch_end = min(len(self.page_widgets) - 1, last_vis + 2)
-        for i in range(prefetch_start, first_vis):
-            self._ensure_page_rendered(i, z_key, dpr, priority=1)
-        for i in range(last_vis + 1, prefetch_end + 1):
-            self._ensure_page_rendered(i, z_key, dpr, priority=1)
-
-        # バッファ外ページのウィジェット参照を解放（LRUキャッシュには残るため戻っても即表示）
-        keep_start = max(0, first_vis - 3)
-        keep_end = min(len(self.page_widgets) - 1, last_vis + 3)
-        for i, widget in enumerate(self.page_widgets):
-            if i < keep_start or i > keep_end:
-                widget.release_pixmap()
-
-        if center_page != self.current_page:
-            self.current_page = center_page
-            self.is_updating_ui = True
-            self.page_spinbox.setValue(self.current_page + 1)
-            self.is_updating_ui = False
-            self._update_status_bar()
-            self._highlight_current_toc_item()
-
-    def _ensure_page_rendered(self, page_index: int, z_key: float, dpr: float, priority: int):
-        widget = self.page_widgets[page_index]
-        if widget.has_pixmap():
-            return
-        cached = self._pixmap_cache.get((page_index, z_key, self.rotation, dpr))
-        if cached is not None:
-            widget.set_rendered_pixmap(cached)
-            return
-        self._render_worker.request_page(
-            self._doc_id,
-            self._render_generation,
-            page_index,
-            self.zoom,
-            self.rotation,
-            dpr,
-            priority=priority,
-        )
-
-    def _prefetch_page(self, page_index: int, z_key: float, dpr: float):
-        if self._pixmap_cache.get((page_index, z_key, self.rotation, dpr)) is not None:
-            return
-        self._render_worker.request_page(
-            self._doc_id,
-            self._render_generation,
-            page_index,
-            self.zoom,
-            self.rotation,
-            dpr,
-            priority=1,
-        )
-
-    def _on_page_rendered(
-        self,
-        doc_id: int,
-        generation: int,
-        page_index: int,
-        zoom: float,
-        rotation: int,
-        dpr: float,
-        qimg: QImage,
-    ):
-        if doc_id != self._doc_id or generation != self._render_generation:
-            return
-        if not self.doc or page_index < 0 or page_index >= len(self.page_widgets):
-            return
-
-        pixmap = QPixmap.fromImage(qimg)
-        pixmap.setDevicePixelRatio(qimg.devicePixelRatio())
-        self._pixmap_cache.put((page_index, round(zoom, 4), rotation, round(dpr, 2)), pixmap)
-
-        widget = self.page_widgets[page_index]
-        if widget.isVisible():
-            widget.set_rendered_pixmap(pixmap)
-
-    # ---------------- ページ移動・ズーム・回転 ----------------
-
-    def _scroll_to_page_index(self, target_index: int):
-        if 0 <= target_index < len(self.page_y_tops):
-            y_pos = self.page_y_tops[target_index]
-            self.scroll_area.verticalScrollBar().setValue(max(0, y_pos - 12))
-
-    def jump_to_page(self, page_num: int):
-        if self.is_updating_ui or not self.doc or not self.page_widgets:
-            return
-
-        target_index = page_num - 1
-        if not (0 <= target_index < len(self.page_widgets)):
-            return
-
-        self.current_page = target_index
-        self.is_updating_ui = True
-        self.page_spinbox.setValue(page_num)
-        self.is_updating_ui = False
-
-        if self.is_single_page_mode:
-            self.update_page_visibility()
-            if self.auto_fit_mode == "width":
-                self.fit_to_width(auto=True)
-            else:
-                self.fit_to_page(auto=True)
-            self.scroll_area.verticalScrollBar().setValue(0)
-            self.scroll_area.horizontalScrollBar().setValue(0)
-        else:
-            self._scroll_to_page_index(target_index)
-
-        self._update_status_bar()
-        self._highlight_current_toc_item()
-
-    def next_page(self):
-        if not self.doc:
-            return
-        val = self.page_spinbox.value()
-        if val < self.page_spinbox.maximum():
-            self.page_spinbox.setValue(val + 1)
-
-    def prev_page(self):
-        if not self.doc:
-            return
-        val = self.page_spinbox.value()
-        if val > 1:
-            self.page_spinbox.setValue(val - 1)
-
-    def _apply_manual_zoom(self, new_zoom: float, anchor_pos: QPointF | None = None):
-        if not self.doc or self.doc.is_closed:
-            return
-        clamped = max(MIN_ZOOM, min(MAX_ZOOM, new_zoom))
-        self.auto_fit_mode = None
-        self._sync_fit_action_states()
-        if abs(clamped - self.zoom) < 1e-4:
-            self._sync_zoom_display()
-            return
-        self.zoom = clamped
-        self.apply_transformations(keep_preview=True, preserve_anchor=True, anchor_pos=anchor_pos)
-
-    def zoom_in(self, anchor_pos: QPointF | None = None):
-        self._apply_manual_zoom(self.zoom * 1.2, anchor_pos=anchor_pos)
-
-    def zoom_out(self, anchor_pos: QPointF | None = None):
-        self._apply_manual_zoom(self.zoom / 1.2, anchor_pos=anchor_pos)
-
-    def actual_size(self):
-        self._apply_manual_zoom(1.0)
-
-    def _on_zoom_combo_selected(self, index: int):
-        if 0 <= index < len(ZOOM_PRESETS):
-            self._apply_manual_zoom(ZOOM_PRESETS[index] / 100.0)
-            self.scroll_area.setFocus()
-
-    def _on_zoom_combo_entered(self):
-        text = self.zoom_combo.currentText().replace("%", "").strip()
-        try:
-            pct = float(text)
-            self._apply_manual_zoom(pct / 100.0)
-        except ValueError:
-            self._sync_zoom_display()
-        self.scroll_area.setFocus()
-
-    def fit_to_width(self, auto: bool = False):
-        if not self.doc or self.doc.is_closed or not self.page_base_rects:
-            return
-        if not auto:
-            self.auto_fit_mode = "width"
-            self._sync_fit_action_states()
-
-        base_w, _ = self._compute_logical_page_size(self.current_page, 1.0, self.rotation)
-        viewport_width = max(100, self.scroll_area.viewport().width() - 44)
-        new_zoom = max(MIN_ZOOM, min(MAX_ZOOM, viewport_width / max(1, base_w)))
-        self.zoom = new_zoom
-        self.apply_transformations(keep_preview=True, preserve_anchor=not auto)
-
-    def fit_to_page(self, auto: bool = False):
-        if not self.doc or self.doc.is_closed or not self.page_base_rects:
-            return
-        if not auto:
-            self.auto_fit_mode = "page"
-            self._sync_fit_action_states()
-
-        base_w, base_h = self._compute_logical_page_size(self.current_page, 1.0, self.rotation)
-        viewport_width = max(100, self.scroll_area.viewport().width() - 44)
-        viewport_height = max(100, self.scroll_area.viewport().height() - 44)
-        new_zoom = min(viewport_width / max(1, base_w), viewport_height / max(1, base_h))
-        self.zoom = max(MIN_ZOOM, min(MAX_ZOOM, new_zoom))
-        self.apply_transformations(keep_preview=True, preserve_anchor=not auto)
-
-    def rotate_cw(self):
-        if not self.doc:
-            return
-        self.rotation = (self.rotation + 90) % 360
-        if self.auto_fit_mode == "width":
-            self.fit_to_width(auto=True)
-        elif self.auto_fit_mode == "page":
-            self.fit_to_page(auto=True)
-        else:
-            self.apply_transformations(keep_preview=False)
-
-    def rotate_ccw(self):
-        if not self.doc:
-            return
-        self.rotation = (self.rotation - 90) % 360
-        if self.auto_fit_mode == "width":
-            self.fit_to_width(auto=True)
-        elif self.auto_fit_mode == "page":
-            self.fit_to_page(auto=True)
-        else:
-            self.apply_transformations(keep_preview=False)
-
-    # ---------------- ページ内文字検索 ----------------
-
-    def toggle_search_bar(self, checked: bool):
-        if checked:
-            self.search_bar.setVisible(True)
-            self.search_input.setFocus()
-            self.search_input.selectAll()
-        else:
-            self.close_search_bar()
-
-    def close_search_bar(self):
-        self.search_bar.setVisible(False)
-        self.search_action.setChecked(False)
-        self._clear_search_state()
-        if self.doc:
-            self.scroll_area.setFocus()
-
-    def _clear_search_state(self):
-        self._search_query = ""
-        self._search_matches.clear()
-        self._search_index = -1
-        if hasattr(self, "search_count_label"):
-            self.search_count_label.setText("")
-        for w in self.page_widgets:
-            w.set_highlights([])
-
-    def _on_search_text_changed(self, text: str):
-        if not text.strip():
-            self._clear_search_state()
-
-    def _on_search_enter(self):
-        query = self.search_input.text().strip()
-        if not query or not self.doc:
-            self._clear_search_state()
-            return
-        if query != self._search_query:
-            self._execute_search(query)
-        else:
-            self.search_next()
-
-    def _execute_search(self, query: str):
-        self._search_query = query
-        self._search_matches.clear()
-        self._search_index = -1
-
-        if not self.doc or self.doc.is_closed:
-            return
-
-        for page_idx in range(self.doc.page_count):
-            page = self.doc.load_page(page_idx)
-            rects = page.search_for(query)
-            for r in rects:
-                self._search_matches.append((page_idx, r))
-
-        if not self._search_matches:
-            self.search_count_label.setText("0 件")
-            for w in self.page_widgets:
-                w.set_highlights([])
-            return
-
-        # 現在ページ以降で最初の一致箇所を選択
-        start_idx = 0
-        for idx, (p_idx, _) in enumerate(self._search_matches):
-            if p_idx >= self.current_page:
-                start_idx = idx
-                break
-        self._go_to_search_match(start_idx)
-
-    def search_next(self):
-        query = self.search_input.text().strip()
-        if not query or not self.doc:
-            return
-        if query != self._search_query:
-            self._execute_search(query)
-            return
-        if not self._search_matches:
-            return
-        next_idx = (self._search_index + 1) % len(self._search_matches)
-        self._go_to_search_match(next_idx)
-
-    def search_prev(self):
-        query = self.search_input.text().strip()
-        if not query or not self.doc:
-            return
-        if query != self._search_query:
-            self._execute_search(query)
-            return
-        if not self._search_matches:
-            return
-        prev_idx = (self._search_index - 1) % len(self._search_matches)
-        self._go_to_search_match(prev_idx)
-
-    def _go_to_search_match(self, match_index: int):
-        self._search_index = match_index
-        total = len(self._search_matches)
-        self.search_count_label.setText(f"{match_index + 1} / {total}")
-
-        by_page: dict[int, list[tuple[fitz.Rect, bool]]] = {}
-        for idx, (p_idx, rect) in enumerate(self._search_matches):
-            by_page.setdefault(p_idx, []).append((rect, idx == match_index))
-
-        for p_idx, widget in enumerate(self.page_widgets):
-            widget.set_highlights(by_page.get(p_idx, []))
-
-        target_page, target_rect = self._search_matches[match_index]
-        if self.is_single_page_mode:
-            if target_page != self.current_page:
-                self.jump_to_page(target_page + 1)
-            widget = self.page_widgets[target_page]
-            wrect = widget.pdf_rect_to_widget_rect(target_rect)
-            vp_h = self.scroll_area.viewport().height()
-            self.scroll_area.verticalScrollBar().setValue(
-                max(0, int(widget.y() + wrect.center().y() - vp_h * 0.5))
-            )
-        else:
-            widget = self.page_widgets[target_page]
-            wrect = widget.pdf_rect_to_widget_rect(target_rect)
-            vp_h = self.scroll_area.viewport().height()
-            target_y = self.page_y_tops[target_page] + wrect.center().y() - vp_h * 0.5
-            self.scroll_area.verticalScrollBar().setValue(max(0, int(target_y)))
-
-    # ---------------- 印刷機能（統合型プレビュー・範囲指定・カラー/モノクロ・両面対応） ----------------
-
-    def print_pdf(self):
-        if not self.doc or self.doc.is_closed:
-            return
-        dlg = PrintPreviewDialog(self, parent=self)
-        dlg.exec()
-
-    def _resolve_orientation(self, page_idx: int, orientation_mode: str) -> QPageLayout.Orientation:
-        if orientation_mode == "portrait":
-            return QPageLayout.Orientation.Portrait
-        if orientation_mode == "landscape":
-            return QPageLayout.Orientation.Landscape
-        pw, ph = self._compute_logical_page_size(page_idx, 1.0, self.rotation)
-        return QPageLayout.Orientation.Landscape if pw > ph else QPageLayout.Orientation.Portrait
-
-    def render_pages_to_printer(
-        self,
-        printer: QPrinter,
-        page_indices: list[int],
-        orientation_mode: str = "auto",
-        color_mode: str = "color",
-        show_progress: bool = True,
-        parent: QWidget | None = None,
-    ) -> bool:
-        if not self.doc or self.doc.is_closed or not page_indices:
-            return False
-
-        owner = parent or self
-        printer.setPageOrientation(self._resolve_orientation(page_indices[0], orientation_mode))
-
-        painter = QPainter()
-        if not painter.begin(printer):
-            QMessageBox.critical(owner, "印刷エラー", "プリンタの初期化に失敗しました。")
-            return False
-
-        progress = None
-        if show_progress:
-            progress = QProgressDialog("印刷を準備しています...", "キャンセル", 0, len(page_indices), owner)
-            progress.setWindowTitle("印刷中")
-            progress.setWindowModality(Qt.WindowModality.WindowModal)
-            progress.setMinimumDuration(300)
-
-        dpi = min(max(printer.resolution(), 150), 300) if show_progress else 150
-        base_scale = dpi / 72.0
-        use_gray = (color_mode == "grayscale")
-        completed = True
-
-        try:
-            for step, page_idx in enumerate(page_indices):
-                if progress is not None:
-                    if progress.wasCanceled():
-                        printer.abort()
-                        completed = False
-                        break
-                    progress.setLabelText(f"印刷中... ({step + 1} / {len(page_indices)} ページ)")
-                    progress.setValue(step)
-                    QApplication.processEvents()
-
-                if step > 0:
-                    printer.setPageOrientation(self._resolve_orientation(page_idx, orientation_mode))
-                    printer.newPage()
-
-                page = self.doc.load_page(page_idx)
-                scale = base_scale
-                est = (page.rect.width * scale) * (page.rect.height * scale)
-                if est > MAX_RENDER_PIXELS:
-                    scale = (MAX_RENDER_PIXELS / max(1.0, page.rect.width * page.rect.height)) ** 0.5
-
-                mat = fitz.Matrix(scale, scale).prerotate(self.rotation)
-                if use_gray:
-                    pix = page.get_pixmap(matrix=mat, colorspace=fitz.csGRAY, alpha=False)
-                    qimg = QImage(
-                        pix.samples,
-                        pix.width,
-                        pix.height,
-                        pix.stride,
-                        QImage.Format.Format_Grayscale8,
-                    ).copy()
-                else:
-                    pix = page.get_pixmap(matrix=mat, alpha=False)
-                    qimg = QImage(
-                        pix.samples,
-                        pix.width,
-                        pix.height,
-                        pix.stride,
-                        QImage.Format.Format_RGB888,
-                    ).copy()
-
-                vp_rect = painter.viewport()
-                target_size = qimg.size()
-                target_size.scale(vp_rect.size(), Qt.AspectRatioMode.KeepAspectRatio)
-                offset_x = vp_rect.x() + (vp_rect.width() - target_size.width()) // 2
-                offset_y = vp_rect.y() + (vp_rect.height() - target_size.height()) // 2
-
-                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-                painter.drawImage(
-                    QRect(offset_x, offset_y, target_size.width(), target_size.height()),
-                    qimg,
-                )
-
-            if progress is not None and completed:
-                progress.setValue(len(page_indices))
-        except Exception as e:
-            completed = False
-            QMessageBox.critical(owner, "印刷エラー", f"印刷処理中にエラーが発生しました:\n{e}")
-        finally:
-            painter.end()
-            if progress is not None:
-                progress.close()
-        return completed
 
 
 class WindowManager:
@@ -4086,7 +4957,10 @@ class WindowManager:
         win.showMaximized()
         if initial_file:
             # ウィンドウ最大化後にロードすることで初期レイアウト・自動フィットを正確にする
-            QTimer.singleShot(0, lambda w=win, f=initial_file: w.load_pdf(f))
+            QTimer.singleShot(
+                0,
+                lambda w=win, f=initial_file: w.load_pdf(f) if w in self.windows else None,
+            )
         return win
 
     def _activate_window(self, win: PdfViewMiya):
@@ -4098,36 +4972,29 @@ class WindowManager:
     def open_file(self, file_path: str | None):
         norm = normalize_file_arg(file_path) if file_path else None
 
-        if norm:
-            # 1. すでに同じファイルを開いているウィンドウがあれば前面表示
-            for win in self.windows:
-                if win.file_path and os.path.normcase(win.file_path) == os.path.normcase(norm):
-                    self._activate_window(win)
-                    return
-
-            # 2. ファイル未読み込みの空きウィンドウがあれば再利用
-            for win in self.windows:
-                if win.doc is None:
-                    self._activate_window(win)
-                    win.load_pdf(norm)
-                    return
-
-            # 3. すべて別ファイル表示中なら新しいウィンドウで即座に開く
-            self.create_window(initial_file=norm)
+        if not self.windows:
+            win = self.create_window(initial_file=norm)
             return
 
-        # ファイル指定なし（アイコンから再起動された等）
-        if self.windows:
-            self._activate_window(self.windows[-1])
-        else:
-            self.create_window()
+        win = self.windows[-1]
+        self._activate_window(win)
+        if norm:
+            win.load_pdf(norm)
 
     def open_files(self, paths: list[str]):
         if not paths:
             self.open_file(None)
             return
-        for p in paths:
-            self.open_file(p)
+        if not self.windows:
+            win = self.create_window()
+            QTimer.singleShot(
+                0,
+                lambda w=win, ps=list(paths): w.load_pdfs(ps) if w in self.windows else None,
+            )
+            return
+        win = self.windows[-1]
+        self._activate_window(win)
+        win.load_pdfs(paths)
 
     def _on_window_closed(self, win):
         if win in self.windows:
@@ -4267,8 +5134,11 @@ def main():
     ipc.start_server()
 
     if initial_files:
-        for path in initial_files:
-            manager.create_window(initial_file=path)
+        win = manager.create_window()
+        QTimer.singleShot(
+            0,
+            lambda w=win, ps=list(initial_files): w.load_pdfs(ps) if w in manager.windows else None,
+        )
     else:
         manager.create_window()
 
