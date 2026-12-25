@@ -1,5 +1,6 @@
 import bisect
 import ctypes
+import functools
 import heapq
 import json
 import os
@@ -7,6 +8,7 @@ import re
 import sys
 import threading
 import time
+import unicodedata
 from collections import OrderedDict
 from pathlib import Path
 
@@ -147,16 +149,55 @@ def format_paper_size(width_pt: float, height_pt: float, rotation: int = 0) -> s
 
 _NATURAL_SPLIT_RE = re.compile(r"(\d+)")
 
+if sys.platform == "win32":
+    try:
+        _SHLWAPI_STRCMP_LOGICAL = ctypes.windll.shlwapi.StrCmpLogicalW
+        _SHLWAPI_STRCMP_LOGICAL.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
+        _SHLWAPI_STRCMP_LOGICAL.restype = ctypes.c_int
+    except Exception:
+        _SHLWAPI_STRCMP_LOGICAL = None
+else:
+    _SHLWAPI_STRCMP_LOGICAL = None
 
-def natural_sort_key(path: str) -> tuple:
-    """ファイル名を大文字小文字を区別せず自然順（例: 2 < 10）で並べるソートキー"""
-    name = os.path.basename(path).casefold()
-    parts = tuple(
+
+def _fallback_natural_key(name: str) -> tuple:
+    norm = unicodedata.normalize("NFKC", name).casefold()
+    return tuple(
         (0, int(tok)) if tok.isdigit() else (1, tok)
-        for tok in _NATURAL_SPLIT_RE.split(name)
+        for tok in _NATURAL_SPLIT_RE.split(norm)
         if tok
     )
-    return (parts, name, os.path.normcase(path))
+
+
+def compare_paths_by_name(a: str, b: str) -> int:
+    """Windowsエクスプローラーと完全一致するファイル名昇順（自然順）比較関数"""
+    name_a = os.path.basename(a)
+    name_b = os.path.basename(b)
+    if _SHLWAPI_STRCMP_LOGICAL is not None:
+        try:
+            cmp_res = _SHLWAPI_STRCMP_LOGICAL(name_a, name_b)
+            if cmp_res != 0:
+                return -1 if cmp_res < 0 else 1
+        except Exception:
+            pass
+    else:
+        ka = _fallback_natural_key(name_a)
+        kb = _fallback_natural_key(name_b)
+        if ka != kb:
+            return -1 if ka < kb else 1
+
+    na = name_a.casefold()
+    nb = name_b.casefold()
+    if na != nb:
+        return -1 if na < nb else 1
+    pa = os.path.normcase(os.path.abspath(a)) if a else ""
+    pb = os.path.normcase(os.path.abspath(b)) if b else ""
+    if pa != pb:
+        return -1 if pa < pb else 1
+    return 0
+
+
+natural_sort_key = functools.cmp_to_key(compare_paths_by_name)
 
 
 def normalize_file_arg(arg: str) -> str | None:
@@ -2551,8 +2592,10 @@ class PdfRenderWorker(QThread):
         try:
             with FITZ_LOCK:
                 new_doc = fitz.open(path)
-                if new_doc.needs_pass and password:
-                    new_doc.authenticate(password)
+                if new_doc.needs_pass:
+                    if not password or not new_doc.authenticate(password):
+                        new_doc.close()
+                        return None
         except Exception:
             return None
 
@@ -2639,6 +2682,7 @@ class PdfRenderWorker(QThread):
                             pix.stride,
                             QImage.Format.Format_RGB888,
                         ).convertToFormat(QImage.Format.Format_RGB32)
+                        del pix
                     qimg.setDevicePixelRatio(eff_dpr)
 
                     with self._lock:
@@ -2946,7 +2990,8 @@ class PdfTabView(QWidget):
         self._render_worker.cancel_other_docs(self._doc_id)
         if not self._pages_initialized:
             self.ensure_pages_initialized()
-            self.state_changed.emit()
+            if not self._layout_initialized:
+                self.state_changed.emit()
             return
         if self.auto_fit_mode == "width":
             self.fit_to_width(auto=True)
@@ -4216,12 +4261,14 @@ class PdfViewMiya(QMainWindow):
         # 設定管理
         self.settings = QSettings(ORG_NAME, APP_NAME)
         self.is_updating_ui = False
-        self._startup_time = time.monotonic()
 
         # 全タブ共有の単一レンダリングワーカー（PyMuPDFのスレッド競合・白紙化を完全防止）
         self._next_doc_id = 1
         self._tabs_by_doc_id: dict[int, PdfTabView] = {}
+        self._tabs_by_path: dict[str, PdfTabView] = {}
         self._last_active_tab: PdfTabView | None = None
+        self._ipc_session_doc_ids: set[int] = set()
+        self._last_ipc_open_time = 0.0
         self._render_worker = PdfRenderWorker(self)
         self._render_worker.page_rendered.connect(self._on_page_rendered)
 
@@ -4635,12 +4682,11 @@ class PdfViewMiya(QMainWindow):
         return widget if isinstance(widget, PdfTabView) else None
 
     def _find_tab_by_path(self, norm_path: str) -> int:
-        target = os.path.normcase(norm_path)
-        for i in range(self.tab_widget.count()):
-            tab = self.tab_widget.widget(i)
-            if isinstance(tab, PdfTabView) and tab.file_path:
-                if os.path.normcase(tab.file_path) == target:
-                    return i
+        tab = self._tabs_by_path.get(os.path.normcase(norm_path))
+        if tab is not None:
+            idx = self.tab_widget.indexOf(tab)
+            if idx >= 0:
+                return idx
         return -1
 
     def _on_page_rendered(
@@ -4664,6 +4710,11 @@ class PdfViewMiya(QMainWindow):
             if self._last_active_tab is tab:
                 self._last_active_tab = None
             self._tabs_by_doc_id.pop(tab._doc_id, None)
+            self._ipc_session_doc_ids.discard(tab._doc_id)
+            if tab.file_path:
+                norm_key = os.path.normcase(tab.file_path)
+                if self._tabs_by_path.get(norm_key) is tab:
+                    self._tabs_by_path.pop(norm_key, None)
             tab.cleanup()
             tab.deleteLater()
 
@@ -4831,32 +4882,42 @@ class PdfViewMiya(QMainWindow):
         if file_paths:
             self.load_pdfs(file_paths)
 
-    def _reorder_tabs_by_name(self):
-        """起動直後の並列受信で順序が前後したタブをファイル名昇順（自然順）へ高速整列する"""
-        count = self.tab_widget.count()
-        if count <= 1:
-            return
-        tabs: list[PdfTabView] = []
-        for i in range(count):
-            w = self.tab_widget.widget(i)
-            if isinstance(w, PdfTabView):
-                tabs.append(w)
-        sorted_tabs = sorted(tabs, key=lambda t: natural_sort_key(t.file_path or ""))
-        if sorted_tabs == tabs:
-            return
+    def _reorder_session_tabs(self, session_doc_ids: set[int]) -> int:
+        """同時オープンセッションに属するタブをその位置範囲内でファイル名昇順（自然順）に整列し先頭インデックスを返す"""
+        if len(session_doc_ids) <= 1:
+            for doc_id in session_doc_ids:
+                tab = self._tabs_by_doc_id.get(doc_id)
+                if tab is not None:
+                    return self.tab_widget.indexOf(tab)
+            return -1
 
-        bar = self.tab_widget.tabBar()
-        self.tab_widget.blockSignals(True)
-        for target_idx, tab in enumerate(sorted_tabs):
-            curr_idx = self.tab_widget.indexOf(tab)
-            if curr_idx >= 0 and curr_idx != target_idx:
-                bar.moveTab(curr_idx, target_idx)
-        self.tab_widget.blockSignals(False)
+        positions: list[int] = []
+        session_tabs: list[PdfTabView] = []
+        for i in range(self.tab_widget.count()):
+            w = self.tab_widget.widget(i)
+            if isinstance(w, PdfTabView) and w._doc_id in session_doc_ids:
+                positions.append(i)
+                session_tabs.append(w)
+
+        if len(session_tabs) <= 1:
+            return positions[0] if positions else -1
+
+        sorted_tabs = sorted(session_tabs, key=lambda t: natural_sort_key(t.file_path or ""))
+        if sorted_tabs != session_tabs:
+            bar = self.tab_widget.tabBar()
+            self.tab_widget.blockSignals(True)
+            for target_pos, tab in zip(positions, sorted_tabs):
+                curr_idx = self.tab_widget.indexOf(tab)
+                if curr_idx >= 0 and curr_idx != target_pos:
+                    bar.moveTab(curr_idx, target_pos)
+            self.tab_widget.blockSignals(False)
+
+        return self.tab_widget.indexOf(sorted_tabs[0])
 
     def load_pdfs(self, file_paths: list[str], from_ipc: bool = False):
         if not file_paths:
             return
-        # 重複を除き、ファイル名の昇順（自然順）に並べてからタブを開く
+        # 重複を除き、Windowsエクスプローラーと完全一致するファイル名昇順（自然順）にソート
         unique_paths: list[str] = []
         seen: set[str] = set()
         for p in file_paths:
@@ -4866,28 +4927,54 @@ class PdfViewMiya(QMainWindow):
                 unique_paths.append(p)
         sorted_paths = sorted(unique_paths, key=natural_sort_key)
 
+        now = time.monotonic()
+        if from_ipc:
+            # 直近 8 秒以内の連続並列到着は同一オープンセッションとして統合整列する
+            # （PyInstaller --onefile 展開による遅延でも昇順が絶対に崩れない）
+            if (now - self._last_ipc_open_time) > 8.0:
+                self._ipc_session_doc_ids.clear()
+            self._last_ipc_open_time = now
+
         first_idx = -1
         opened_paths: list[str] = []
-        for path in sorted_paths:
-            idx, opened_norm = self._open_pdf_into_tab(path, activate=False, defer_recent=True)
-            if idx >= 0 and first_idx < 0:
-                first_idx = idx
-            if opened_norm:
-                opened_paths.append(opened_norm)
+        session_batch_ids: set[int] = set()
+
+        self.tab_widget.setUpdatesEnabled(False)
+        try:
+            for path in sorted_paths:
+                idx, opened_norm = self._open_pdf_into_tab(path, activate=False, defer_recent=True)
+                if idx >= 0:
+                    if first_idx < 0:
+                        first_idx = idx
+                    w = self.tab_widget.widget(idx)
+                    if isinstance(w, PdfTabView):
+                        session_batch_ids.add(w._doc_id)
+                if opened_norm:
+                    opened_paths.append(opened_norm)
+
+            if from_ipc:
+                self._ipc_session_doc_ids.update(session_batch_ids)
+                if len(self._ipc_session_doc_ids) > 1:
+                    reordered_first = self._reorder_session_tabs(self._ipc_session_doc_ids)
+                    if reordered_first >= 0:
+                        first_idx = reordered_first
+            elif len(session_batch_ids) > 1:
+                reordered_first = self._reorder_session_tabs(session_batch_ids)
+                if reordered_first >= 0:
+                    first_idx = reordered_first
+
+            if 0 <= first_idx < self.tab_widget.count():
+                self.tab_widget.blockSignals(True)
+                self.central_stack.setCurrentIndex(1)
+                self.tab_widget.setCurrentIndex(first_idx)
+                self.tab_widget.blockSignals(False)
+        finally:
+            self.tab_widget.setUpdatesEnabled(True)
 
         if opened_paths:
             self._add_recent_files(opened_paths)
 
-        # 起動直後（2秒以内）の複数並列オープン時は、初回タブを含め全体を自然順ソートして先頭を表示
-        if from_ipc and (time.monotonic() - self._startup_time) <= 2.0 and self.tab_widget.count() > 1:
-            self._reorder_tabs_by_name()
-            first_idx = 0
-
-        if first_idx >= 0:
-            self.tab_widget.blockSignals(True)
-            self.central_stack.setCurrentIndex(1)
-            self.tab_widget.setCurrentIndex(first_idx)
-            self.tab_widget.blockSignals(False)
+        if 0 <= first_idx < self.tab_widget.count():
             self._on_tab_changed(first_idx)
 
     def load_pdf(self, file_path: str) -> bool:
@@ -4968,6 +5055,7 @@ class PdfViewMiya(QMainWindow):
         self._next_doc_id += 1
         tab = PdfTabView(self._render_worker, doc_id, self.tab_widget)
         self._tabs_by_doc_id[doc_id] = tab
+        self._tabs_by_path[os.path.normcase(norm_path)] = tab
         tab.state_changed.connect(lambda t=tab: self._on_tab_state_changed(t))
         tab.search_visibility_changed.connect(
             lambda vis, t=tab: self._on_tab_search_visibility_changed(t, vis)
@@ -5353,9 +5441,10 @@ class SingleInstanceBridge:
         if self._batch_timer is None:
             self._batch_timer = QTimer()
             self._batch_timer.setSingleShot(True)
-            self._batch_timer.setInterval(100)
+            self._batch_timer.setInterval(180)
             self._batch_timer.timeout.connect(self._flush_pending_files)
         self.server = QLocalServer()
+        self.server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
         if not self.server.listen(self.server_name):
             QLocalServer.removeServer(self.server_name)
             self.server.listen(self.server_name)
@@ -5474,7 +5563,7 @@ def main():
     ipc = SingleInstanceBridge(IPC_SERVER_NAME)
     if not ipc.acquire_primary_lock():
         _core_app = QCoreApplication(sys.argv)
-        ipc.try_send_to_existing(initial_files, timeout_ms=5000)
+        ipc.try_send_to_existing(initial_files, timeout_ms=10000)
         sys.exit(0)
 
     app = QApplication(sys.argv)
@@ -5491,10 +5580,11 @@ def main():
 
     win = manager.create_window()
     if initial_files:
-        # 単一ファイル起動は 0ms 遅延で即時オープン（後続並列ファイル到着時は自動で昇順整列）
+        # 単一ファイル起動は 0ms 遅延で即時オープンし、IPC セッションとして記録する
+        # （後続の並列起動ファイルは到着時刻に関わらず同じセッション内で昇順整列される）
         QTimer.singleShot(
             0,
-            lambda w=win, ps=list(initial_files): w.load_pdfs(ps) if w in manager.windows else None,
+            lambda w=win, ps=list(initial_files): w.load_pdfs(ps, from_ipc=True) if w in manager.windows else None,
         )
 
     sys.exit(app.exec())
