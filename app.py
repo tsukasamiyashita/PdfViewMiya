@@ -44,7 +44,7 @@ from PyQt6.QtWidgets import (
 )
 
 APP_NAME = "PdfViewMiya"
-APP_VERSION = "v2.0.0"
+APP_VERSION = "v2.0.1"
 ORG_NAME = "MiyaTools"
 PROG_ID = "PdfViewMiya.Document"
 IPC_SERVER_NAME = "PdfViewMiya_SingleInstance_v1"
@@ -56,6 +56,9 @@ ZOOM_PRESETS = [25, 50, 75, 100, 125, 150, 200, 300, 400]
 
 # 単一ページ描画時の最大ピクセル数上限（巨大図面の高倍率拡大でのOOM防止）
 MAX_RENDER_PIXELS = 48_000_000
+
+# PyMuPDF(MuPDF) はスレッド非安全のため全呼び出しを直列化する共通ロック
+FITZ_LOCK = threading.RLock()
 
 # 標準用紙サイズ一覧 (幅mm, 高さmm, 名称) ※短辺 <= 長辺で格納
 PAPER_SIZES_MM = [
@@ -2387,47 +2390,63 @@ class PixmapCache:
 
 
 class PdfRenderWorker(QThread):
-    """専用スレッドでPyMuPDFレンダリングを非同期実行するワーカー"""
+    """単一スレッドで複数タブのPyMuPDFレンダリングを安全に直列実行する共有ワーカー"""
 
     page_rendered = pyqtSignal(int, int, int, float, int, float, QImage)
+    MAX_OPEN_DOCS = 8
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._running = True
-        self._doc_id = 0
-        self._render_gen = 0
-        self._pending_open: tuple[int, str, str] | None = None
-        self._pending_close = False
+        self._doc_meta: dict[int, tuple[str, str]] = {}
+        self._doc_gens: dict[int, int] = {}
+        self._active_docs: set[int] = set()
+        self._docs: OrderedDict[int, object] = OrderedDict()
+        self._pending_closes: set[int] = set()
         self._queue: list[tuple[int, int, int, int, int, float, int, float]] = []
         self._queued_keys: set[tuple[int, int, int]] = set()
         self._seq = 0
-        self._doc = None
 
-    def open_document(self, doc_id: int, file_path: str, password: str = ""):
+    def open_document(self, doc_id: int, file_path: str, password: str = "", render_gen: int = 0):
         with self._cond:
-            self._doc_id = doc_id
-            self._pending_open = (doc_id, file_path, password)
-            self._pending_close = False
-            self._queue.clear()
-            self._queued_keys.clear()
+            self._active_docs.add(doc_id)
+            self._pending_closes.discard(doc_id)
+            self._doc_meta[doc_id] = (file_path, password)
+            self._doc_gens[doc_id] = render_gen
+            # 同一doc_idの古いキューを除去
+            if self._queue:
+                kept = [t for t in self._queue if t[2] != doc_id]
+                if len(kept) != len(self._queue):
+                    heapq.heapify(kept)
+                    self._queue = kept
+                    self._queued_keys = {(t[2], t[3], t[4]) for t in kept}
             self._cond.notify_all()
 
     def close_document(self, doc_id: int):
         with self._cond:
-            self._doc_id = doc_id
-            self._pending_open = None
-            self._pending_close = True
-            self._queue.clear()
-            self._queued_keys.clear()
+            self._active_docs.discard(doc_id)
+            self._doc_meta.pop(doc_id, None)
+            self._doc_gens.pop(doc_id, None)
+            self._pending_closes.add(doc_id)
+            if self._queue:
+                kept = [t for t in self._queue if t[2] != doc_id]
+                if len(kept) != len(self._queue):
+                    heapq.heapify(kept)
+                    self._queue = kept
+                    self._queued_keys = {(t[2], t[3], t[4]) for t in kept}
             self._cond.notify_all()
 
-    def set_render_generation(self, render_gen: int):
+    def set_render_generation(self, doc_id: int, render_gen: int):
         with self._cond:
-            self._render_gen = render_gen
-            self._queue.clear()
-            self._queued_keys.clear()
+            self._doc_gens[doc_id] = render_gen
+            if self._queue:
+                kept = [t for t in self._queue if not (t[2] == doc_id and t[3] != render_gen)]
+                if len(kept) != len(self._queue):
+                    heapq.heapify(kept)
+                    self._queue = kept
+                    self._queued_keys = {(t[2], t[3], t[4]) for t in kept}
             self._cond.notify_all()
 
     def request_page(
@@ -2441,7 +2460,7 @@ class PdfRenderWorker(QThread):
         priority: int = 0,
     ):
         with self._cond:
-            if doc_id != self._doc_id or render_gen != self._render_gen:
+            if doc_id not in self._active_docs or self._doc_gens.get(doc_id) != render_gen:
                 return
             dedup_key = (doc_id, render_gen, page_index)
             if dedup_key in self._queued_keys:
@@ -2458,9 +2477,9 @@ class PdfRenderWorker(QThread):
     def prune_queue(self, doc_id: int, render_gen: int, valid_pages: set[int]):
         """スクロールで画面・先読み範囲外へ去った未処理リクエストをキューから即破棄する"""
         with self._cond:
-            if not self._queue or doc_id != self._doc_id or render_gen != self._render_gen:
+            if not self._queue or doc_id not in self._active_docs or self._doc_gens.get(doc_id) != render_gen:
                 return
-            kept = [t for t in self._queue if t[4] in valid_pages]
+            kept = [t for t in self._queue if t[2] != doc_id or t[4] in valid_pages]
             if len(kept) != len(self._queue):
                 heapq.heapify(kept)
                 self._queue = kept
@@ -2474,26 +2493,65 @@ class PdfRenderWorker(QThread):
             self._cond.notify_all()
         self.wait(3000)
 
-    def _safe_close_doc(self):
-        if self._doc is not None:
+    def _safe_close_handle(self, doc):
+        if doc is not None:
             try:
-                self._doc.close()
+                with FITZ_LOCK:
+                    doc.close()
             except Exception:
                 pass
-            self._doc = None
+
+    def _close_all_docs(self):
+        handles = list(self._docs.values())
+        self._docs.clear()
+        for doc in handles:
+            self._safe_close_handle(doc)
+
+    def _get_or_open_doc(self, doc_id: int):
+        doc = self._docs.get(doc_id)
+        if doc is not None:
+            self._docs.move_to_end(doc_id)
+            return doc
+
+        with self._lock:
+            if doc_id not in self._active_docs:
+                return None
+            meta = self._doc_meta.get(doc_id)
+        if meta is None:
+            return None
+
+        path, password = meta
+        try:
+            with FITZ_LOCK:
+                new_doc = fitz.open(path)
+                if new_doc.needs_pass and password:
+                    new_doc.authenticate(password)
+        except Exception:
+            return None
+
+        with self._lock:
+            still_active = doc_id in self._active_docs
+        if not still_active:
+            self._safe_close_handle(new_doc)
+            return None
+
+        self._docs[doc_id] = new_doc
+        self._docs.move_to_end(doc_id)
+        while len(self._docs) > self.MAX_OPEN_DOCS:
+            _, evicted = self._docs.popitem(last=False)
+            self._safe_close_handle(evicted)
+        return new_doc
 
     def run(self):
         try:
             while True:
                 task = None
-                open_req = None
-                do_close = False
+                closes: list[int] = []
 
                 with self._cond:
                     while (
                         self._running
-                        and self._pending_open is None
-                        and not self._pending_close
+                        and not self._pending_closes
                         and not self._queue
                     ):
                         self._cond.wait()
@@ -2501,34 +2559,17 @@ class PdfRenderWorker(QThread):
                     if not self._running:
                         break
 
-                    if self._pending_close:
-                        do_close = True
-                        self._pending_close = False
-                    elif self._pending_open is not None:
-                        open_req = self._pending_open
-                        self._pending_open = None
+                    if self._pending_closes:
+                        closes = list(self._pending_closes)
+                        self._pending_closes.clear()
                     elif self._queue:
                         task = heapq.heappop(self._queue)
                         self._queued_keys.discard((task[2], task[3], task[4]))
 
-                if do_close:
-                    self._safe_close_doc()
-                    continue
-
-                if open_req is not None:
-                    req_doc_id, path, password = open_req
-                    self._safe_close_doc()
-                    try:
-                        doc = fitz.open(path)
-                        if doc.needs_pass and password:
-                            doc.authenticate(password)
-                        with self._lock:
-                            if req_doc_id == self._doc_id:
-                                self._doc = doc
-                            else:
-                                doc.close()
-                    except Exception:
-                        self._safe_close_doc()
+                if closes:
+                    for cid in closes:
+                        handle = self._docs.pop(cid, None)
+                        self._safe_close_handle(handle)
                     continue
 
                 if task is None:
@@ -2537,52 +2578,56 @@ class PdfRenderWorker(QThread):
                 _, _, req_doc_id, req_render_gen, page_index, zoom, rotation, dpr = task
                 with self._lock:
                     if (
-                        req_doc_id != self._doc_id
-                        or req_render_gen != self._render_gen
-                        or self._doc is None
+                        req_doc_id not in self._active_docs
+                        or self._doc_gens.get(req_doc_id) != req_render_gen
                     ):
                         continue
-                    doc = self._doc
 
-                if page_index < 0 or page_index >= doc.page_count:
+                doc = self._get_or_open_doc(req_doc_id)
+                if doc is None:
                     continue
 
                 try:
-                    page = doc.load_page(page_index)
-                    eff_dpr = dpr
-                    base_w = max(1.0, page.rect.width * zoom)
-                    base_h = max(1.0, page.rect.height * zoom)
-                    est_pixels = base_w * base_h * eff_dpr * eff_dpr
-                    if est_pixels > MAX_RENDER_PIXELS:
-                        scale_limit = (MAX_RENDER_PIXELS / max(1.0, base_w * base_h)) ** 0.5
-                        eff_dpr = max(0.5, min(eff_dpr, scale_limit))
+                    with FITZ_LOCK:
+                        if doc.is_closed or page_index < 0 or page_index >= doc.page_count:
+                            continue
+                        page = doc.load_page(page_index)
+                        eff_dpr = dpr
+                        base_w = max(1.0, page.rect.width * zoom)
+                        base_h = max(1.0, page.rect.height * zoom)
+                        est_pixels = base_w * base_h * eff_dpr * eff_dpr
+                        if est_pixels > MAX_RENDER_PIXELS:
+                            scale_limit = (MAX_RENDER_PIXELS / max(1.0, base_w * base_h)) ** 0.5
+                            eff_dpr = max(0.5, min(eff_dpr, scale_limit))
 
-                    mat = fitz.Matrix(zoom * eff_dpr, zoom * eff_dpr).prerotate(rotation)
-                    pix = page.get_pixmap(matrix=mat, alpha=False)
+                        mat = fitz.Matrix(zoom * eff_dpr, zoom * eff_dpr).prerotate(rotation)
+                        pix = page.get_pixmap(matrix=mat, alpha=False)
 
-                    # スレッド間で安全に渡すため QImage をコピーしてバッファを独立させる
-                    qimg = QImage(
-                        pix.samples,
-                        pix.width,
-                        pix.height,
-                        pix.stride,
-                        QImage.Format.Format_RGB888,
-                    ).copy()
+                        # スレッド間で安全に渡すため QImage をコピーしてバッファを独立させる
+                        qimg = QImage(
+                            pix.samples,
+                            pix.width,
+                            pix.height,
+                            pix.stride,
+                            QImage.Format.Format_RGB888,
+                        ).copy()
                     qimg.setDevicePixelRatio(eff_dpr)
 
                     with self._lock:
                         still_valid = (
-                            req_doc_id == self._doc_id
-                            and req_render_gen == self._render_gen
+                            req_doc_id in self._active_docs
+                            and self._doc_gens.get(req_doc_id) == req_render_gen
                         )
                     if still_valid:
                         self.page_rendered.emit(
                             req_doc_id, req_render_gen, page_index, zoom, rotation, dpr, qimg
                         )
                 except Exception:
-                    pass
+                    # 破損ハンドル疑い時はキャッシュから外して次回再オープン可能にする
+                    broken = self._docs.pop(req_doc_id, None)
+                    self._safe_close_handle(broken)
         finally:
-            self._safe_close_doc()
+            self._close_all_docs()
 
 
 class PdfPageWidget(QWidget):
@@ -2790,7 +2835,7 @@ class PdfTabView(QWidget):
     toc_visibility_changed = pyqtSignal(bool)
     escape_requested = pyqtSignal()
 
-    def __init__(self, parent=None):
+    def __init__(self, render_worker: PdfRenderWorker, doc_id: int, parent=None):
         super().__init__(parent)
 
         # ドキュメント・表示状態
@@ -2806,6 +2851,7 @@ class PdfTabView(QWidget):
         self.current_page = 0
         self.is_single_page_mode = False
         self.auto_fit_mode: str | None = None  # "width", "page", or None
+        self._is_active_tab = False
 
         # 目次とページの対応管理
         self._toc_items_by_page: list[tuple[int, QTreeWidgetItem]] = []
@@ -2832,12 +2878,11 @@ class PdfTabView(QWidget):
         # 単一ページモードでのホイール連続ページめくり誤爆防止
         self._last_wheel_page_turn = 0.0
 
-        # 非同期レンダリング管理（ドキュメント世代と描画世代を分離）
-        self._doc_id = 0
+        # 共有ワーカーによる非同期レンダリング管理（タブ固有のdoc_idと描画世代）
+        self._doc_id = doc_id
         self._render_generation = 0
-        self._pixmap_cache = PixmapCache()
-        self._render_worker = PdfRenderWorker(self)
-        self._render_worker.page_rendered.connect(self._on_page_rendered)
+        self._pixmap_cache = PixmapCache(max_bytes=96 * 1024 * 1024, max_items=24)
+        self._render_worker = render_worker
 
         # リサイズ追従デバウンスタイマー
         self._resize_timer = QTimer(self)
@@ -2854,18 +2899,26 @@ class PdfTabView(QWidget):
         self._ui_ready = False
         self._init_ui()
         self._ui_ready = True
-        self._render_worker.start()
 
     def cleanup(self):
-        """タブを閉じる際にタイマー・ワーカー・ドキュメント・キャッシュを確実に解放する"""
+        """タブを閉じる際にタイマー・ドキュメント・キャッシュを確実に解放する（共有ワーカーは止めない）"""
+        self._is_active_tab = False
         self._resize_timer.stop()
         self._zoom_render_timer.stop()
         self._close_current_document()
-        self._render_worker.stop()
+
+    def set_active_tab(self, active: bool):
+        """タブの表示状態変更に応じてレンダリング要求とフィット追従を制御する"""
+        self._is_active_tab = active
+        if not active or not self.doc or self.doc.is_closed:
+            return
+        if self.auto_fit_mode in ("width", "page"):
+            self._resize_timer.start()
+        self.on_scroll(request_renders=True)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if self.doc is not None and self.auto_fit_mode in ("width", "page"):
+        if self._is_active_tab and self.doc is not None and self.auto_fit_mode in ("width", "page"):
             self._resize_timer.start()
 
     def _init_ui(self):
@@ -3152,14 +3205,14 @@ class PdfTabView(QWidget):
     # ---------------- PDF 読み込み・解放 ----------------
 
     def _close_current_document(self):
-        self._doc_id += 1
         self._render_generation += 1
         self._render_worker.close_document(self._doc_id)
         self._pixmap_cache.clear()
 
         if self.doc is not None:
             try:
-                self.doc.close()
+                with FITZ_LOCK:
+                    self.doc.close()
             except Exception:
                 pass
             self.doc = None
@@ -3200,9 +3253,10 @@ class PdfTabView(QWidget):
         self.current_page = 0
         self.auto_fit_mode = "page"
 
-        self._doc_id += 1
         self._render_generation += 1
-        self._render_worker.open_document(self._doc_id, norm_path, password_used)
+        self._render_worker.open_document(
+            self._doc_id, norm_path, password_used, self._render_generation
+        )
 
         self.close_search_bar()
         self.load_toc()
@@ -3221,7 +3275,8 @@ class PdfTabView(QWidget):
         if not self.doc:
             return
 
-        toc = self.doc.get_toc()
+        with FITZ_LOCK:
+            toc = self.doc.get_toc()
         if not toc:
             item = QTreeWidgetItem(["目次がありません"])
             item.setFlags(Qt.ItemFlag.NoItemFlags)
@@ -3433,7 +3488,7 @@ class PdfTabView(QWidget):
         anchor = self._capture_scroll_anchor(anchor_pos) if preserve_anchor else None
 
         self._render_generation += 1
-        self._render_worker.set_render_generation(self._render_generation)
+        self._render_worker.set_render_generation(self._doc_id, self._render_generation)
         if defer_render:
             self._zoom_render_timer.start()
         else:
@@ -3495,7 +3550,7 @@ class PdfTabView(QWidget):
             self.scroll_widget.setUpdatesEnabled(True)
 
         self._sync_zoom_display()
-        self.on_scroll(request_renders=not defer_render)
+        self.on_scroll(request_renders=self._is_active_tab and (not defer_render))
 
     # ---------------- 高速 O(log N) スクロール＆非同期レンダリング ----------------
 
@@ -3511,6 +3566,9 @@ class PdfTabView(QWidget):
 
         dpr = round(self.devicePixelRatioF(), 2)
         z_key = round(self.zoom, 4)
+
+        if not self._is_active_tab:
+            request_renders = False
 
         if self.is_single_page_mode:
             if 0 <= self.current_page < len(self.page_widgets):
@@ -3838,8 +3896,9 @@ class PdfTabView(QWidget):
         for page_idx in range(total_pages):
             if search_gen != self._search_gen or not self.doc or self.doc.is_closed:
                 return
-            page = self.doc.load_page(page_idx)
-            rects = page.search_for(query)
+            with FITZ_LOCK:
+                page = self.doc.load_page(page_idx)
+                rects = page.search_for(query)
             if rects:
                 page_entries = self._search_by_page.setdefault(page_idx, [])
                 for r in rects:
@@ -3999,31 +4058,32 @@ class PdfTabView(QWidget):
                     printer.setPageOrientation(self._resolve_orientation(page_idx, orientation_mode))
                     printer.newPage()
 
-                page = self.doc.load_page(page_idx)
-                scale = base_scale
-                est = (page.rect.width * scale) * (page.rect.height * scale)
-                if est > MAX_RENDER_PIXELS:
-                    scale = (MAX_RENDER_PIXELS / max(1.0, page.rect.width * page.rect.height)) ** 0.5
+                with FITZ_LOCK:
+                    page = self.doc.load_page(page_idx)
+                    scale = base_scale
+                    est = (page.rect.width * scale) * (page.rect.height * scale)
+                    if est > MAX_RENDER_PIXELS:
+                        scale = (MAX_RENDER_PIXELS / max(1.0, page.rect.width * page.rect.height)) ** 0.5
 
-                mat = fitz.Matrix(scale, scale).prerotate(self.rotation)
-                if use_gray:
-                    pix = page.get_pixmap(matrix=mat, colorspace=fitz.csGRAY, alpha=False)
-                    qimg = QImage(
-                        pix.samples,
-                        pix.width,
-                        pix.height,
-                        pix.stride,
-                        QImage.Format.Format_Grayscale8,
-                    )
-                else:
-                    pix = page.get_pixmap(matrix=mat, alpha=False)
-                    qimg = QImage(
-                        pix.samples,
-                        pix.width,
-                        pix.height,
-                        pix.stride,
-                        QImage.Format.Format_RGB888,
-                    )
+                    mat = fitz.Matrix(scale, scale).prerotate(self.rotation)
+                    if use_gray:
+                        pix = page.get_pixmap(matrix=mat, colorspace=fitz.csGRAY, alpha=False)
+                        qimg = QImage(
+                            pix.samples,
+                            pix.width,
+                            pix.height,
+                            pix.stride,
+                            QImage.Format.Format_Grayscale8,
+                        ).copy()
+                    else:
+                        pix = page.get_pixmap(matrix=mat, alpha=False)
+                        qimg = QImage(
+                            pix.samples,
+                            pix.width,
+                            pix.height,
+                            pix.stride,
+                            QImage.Format.Format_RGB888,
+                        ).copy()
 
                 vp_rect = painter.viewport()
                 target_size = qimg.size()
@@ -4067,9 +4127,17 @@ class PdfViewMiya(QMainWindow):
         self.settings = QSettings(ORG_NAME, APP_NAME)
         self.is_updating_ui = False
 
+        # 全タブ共有の単一レンダリングワーカー（PyMuPDFのスレッド競合・白紙化を完全防止）
+        self._next_doc_id = 1
+        self._tabs_by_doc_id: dict[int, PdfTabView] = {}
+        self._last_active_tab: PdfTabView | None = None
+        self._render_worker = PdfRenderWorker(self)
+        self._render_worker.page_rendered.connect(self._on_page_rendered)
+
         self._ui_ready = False
         self._init_ui()
         self._ui_ready = True
+        self._render_worker.start()
         self._update_document_actions_enabled(False)
         self._update_recent_files_menu()
 
@@ -4111,6 +4179,7 @@ class PdfViewMiya(QMainWindow):
             self._shortcut_popup.hide()
         while self.tab_widget.count() > 0:
             self._dispose_tab(0)
+        self._render_worker.stop()
         self.window_closed.emit(self)
         super().closeEvent(event)
 
@@ -4483,10 +4552,27 @@ class PdfViewMiya(QMainWindow):
                     return i
         return -1
 
+    def _on_page_rendered(
+        self,
+        doc_id: int,
+        generation: int,
+        page_index: int,
+        zoom: float,
+        rotation: int,
+        dpr: float,
+        qimg: QImage,
+    ):
+        tab = self._tabs_by_doc_id.get(doc_id)
+        if tab is not None:
+            tab._on_page_rendered(doc_id, generation, page_index, zoom, rotation, dpr, qimg)
+
     def _dispose_tab(self, index: int):
         tab = self.tab_widget.widget(index)
         self.tab_widget.removeTab(index)
         if isinstance(tab, PdfTabView):
+            if self._last_active_tab is tab:
+                self._last_active_tab = None
+            self._tabs_by_doc_id.pop(tab._doc_id, None)
             tab.cleanup()
             tab.deleteLater()
 
@@ -4517,10 +4603,14 @@ class PdfViewMiya(QMainWindow):
             self.tab_widget.setCurrentIndex((self.tab_widget.currentIndex() - 1) % cnt)
 
     def _on_tab_changed(self, index: int):
+        new_tab = self._active_tab()
+        if self._last_active_tab is not None and self._last_active_tab is not new_tab:
+            self._last_active_tab.set_active_tab(False)
+        self._last_active_tab = new_tab
         self._sync_ui_from_active_tab()
-        tab = self._active_tab()
-        if tab is not None and tab.doc is not None:
-            tab.scroll_area.setFocus()
+        if new_tab is not None and new_tab.doc is not None:
+            new_tab.set_active_tab(True)
+            new_tab.scroll_area.setFocus()
 
     def _on_tab_state_changed(self, tab: PdfTabView):
         if tab is self._active_tab():
@@ -4648,28 +4738,44 @@ class PdfViewMiya(QMainWindow):
             self.load_pdfs(file_paths)
 
     def load_pdfs(self, file_paths: list[str]):
+        if not file_paths:
+            return
+        last_idx = -1
         for path in file_paths:
-            self.load_pdf(path)
+            idx = self._open_pdf_into_tab(path, activate=False)
+            if idx >= 0:
+                last_idx = idx
+        if last_idx >= 0:
+            self.central_stack.setCurrentIndex(1)
+            self.tab_widget.setCurrentIndex(last_idx)
+            self._on_tab_changed(last_idx)
 
     def load_pdf(self, file_path: str) -> bool:
+        idx = self._open_pdf_into_tab(file_path, activate=True)
+        return idx >= 0
+
+    def _open_pdf_into_tab(self, file_path: str, activate: bool = True) -> int:
         norm_path = normalize_file_arg(file_path)
         if not norm_path:
             QMessageBox.warning(self, "エラー", f"ファイルが見つかりません:\n{file_path}")
-            return False
+            return -1
 
-        # すでに開いているタブがあればそのまま切り替える
+        # すでに開いているタブがあればそのまま返す
         existing_idx = self._find_tab_by_path(norm_path)
         if existing_idx >= 0:
-            self.central_stack.setCurrentIndex(1)
-            self.tab_widget.setCurrentIndex(existing_idx)
-            return True
+            if activate:
+                self.central_stack.setCurrentIndex(1)
+                self.tab_widget.setCurrentIndex(existing_idx)
+            return existing_idx
 
-        # 検証・認証してから新規タブを作成する（安全設計）
+        # 検証・認証してから新規タブを作成する（安全設計・FITZ_LOCKで保護）
         new_doc = None
         password_used = ""
         try:
-            new_doc = fitz.open(norm_path)
-            if new_doc.needs_pass:
+            with FITZ_LOCK:
+                new_doc = fitz.open(norm_path)
+                needs_pass = new_doc.needs_pass
+            if needs_pass:
                 authenticated = False
                 while True:
                     pwd, ok = QInputDialog.getText(
@@ -4679,33 +4785,41 @@ class PdfViewMiya(QMainWindow):
                         QLineEdit.EchoMode.Password,
                     )
                     if not ok:
-                        new_doc.close()
-                        return False
-                    if new_doc.authenticate(pwd):
+                        with FITZ_LOCK:
+                            new_doc.close()
+                        return -1
+                    with FITZ_LOCK:
+                        ok_auth = new_doc.authenticate(pwd)
+                    if ok_auth:
                         password_used = pwd
                         authenticated = True
                         break
                     QMessageBox.warning(self, "認証エラー", "パスワードが正しくありません。もう一度入力してください。")
                 if not authenticated:
+                    with FITZ_LOCK:
+                        new_doc.close()
+                    return -1
+
+            with FITZ_LOCK:
+                if new_doc.page_count <= 0:
                     new_doc.close()
-                    return False
-
-            if new_doc.page_count <= 0:
-                new_doc.close()
-                QMessageBox.warning(self, "エラー", "このPDFには表示可能なページがありません。")
-                return False
-
-            base_rects = [fitz.Rect(new_doc.load_page(i).rect) for i in range(new_doc.page_count)]
+                    QMessageBox.warning(self, "エラー", "このPDFには表示可能なページがありません。")
+                    return -1
+                base_rects = [fitz.Rect(new_doc.load_page(i).rect) for i in range(new_doc.page_count)]
         except Exception as e:
             if new_doc is not None:
                 try:
-                    new_doc.close()
+                    with FITZ_LOCK:
+                        new_doc.close()
                 except Exception:
                     pass
             QMessageBox.critical(self, "エラー", f"PDFの読み込みに失敗しました:\n{e}")
-            return False
+            return -1
 
-        tab = PdfTabView(self.tab_widget)
+        doc_id = self._next_doc_id
+        self._next_doc_id += 1
+        tab = PdfTabView(self._render_worker, doc_id, self.tab_widget)
+        self._tabs_by_doc_id[doc_id] = tab
         tab.state_changed.connect(lambda t=tab: self._on_tab_state_changed(t))
         tab.search_visibility_changed.connect(
             lambda vis, t=tab: self._on_tab_search_visibility_changed(t, vis)
@@ -4716,16 +4830,19 @@ class PdfViewMiya(QMainWindow):
         tab.escape_requested.connect(self._on_tab_escape_requested)
 
         label = os.path.basename(norm_path)
+        self.tab_widget.blockSignals(True)
         idx = self.tab_widget.addTab(tab, label)
         self.tab_widget.setTabToolTip(idx, norm_path)
-        self.central_stack.setCurrentIndex(1)
-        self.tab_widget.setCurrentIndex(idx)
+        if activate:
+            self.central_stack.setCurrentIndex(1)
+            self.tab_widget.setCurrentIndex(idx)
+        self.tab_widget.blockSignals(False)
 
         tab.set_document(norm_path, new_doc, password_used, base_rects)
         self._add_recent_file(norm_path)
-        self._sync_ui_from_active_tab()
-        tab.scroll_area.setFocus()
-        return True
+        if activate:
+            self._on_tab_changed(idx)
+        return idx
 
     # ---------------- アクティブタブへの操作委譲 ----------------
 
