@@ -5119,26 +5119,79 @@ class WindowManager:
 
 
 class SingleInstanceBridge:
-    """2回目以降のダブルクリック起動を既存プロセスへ転送して高速オープンするIPC"""
+    """エクスプローラーからの複数同時起動を確実に1ウィンドウのタブへ集約するIPC"""
+
+    ERROR_ALREADY_EXISTS = 183
 
     def __init__(self, server_name: str, on_files_received):
         self.server_name = server_name
+        self.mutex_name = f"Local\\{server_name}_Mutex"
         self.on_files_received = on_files_received
         self.server: QLocalServer | None = None
+        self._mutex_handle = None
+        self._pending_files: list[str] = []
+        self._batch_timer = QTimer()
+        self._batch_timer.setSingleShot(True)
+        self._batch_timer.setInterval(80)
+        self._batch_timer.timeout.connect(self._flush_pending_files)
 
-    def try_send_to_existing(self, file_paths: list[str]) -> bool:
-        socket = QLocalSocket()
-        socket.connectToServer(self.server_name)
-        if not socket.waitForConnected(250):
-            return False
+    def acquire_primary_lock(self) -> bool:
+        """OSレベルのNamed Mutexでプライマリインスタンスを原子的に判定する"""
+        if sys.platform != "win32":
+            return True
+        try:
+            kernel32 = ctypes.windll.kernel32
+            kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+            kernel32.CreateMutexW.restype = ctypes.c_void_p
+            kernel32.GetLastError.argtypes = []
+            kernel32.GetLastError.restype = ctypes.c_ulong
+            handle = kernel32.CreateMutexW(None, False, self.mutex_name)
+            if not handle:
+                return True
+            last_err = kernel32.GetLastError()
+            self._mutex_handle = handle
+            if last_err == self.ERROR_ALREADY_EXISTS:
+                self._release_mutex()
+                return False
+            return True
+        except Exception:
+            return True
 
+    def _release_mutex(self):
+        if self._mutex_handle is not None and sys.platform == "win32":
+            try:
+                kernel32 = ctypes.windll.kernel32
+                kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+                kernel32.CloseHandle.restype = ctypes.c_bool
+                kernel32.CloseHandle(self._mutex_handle)
+            except Exception:
+                pass
+            self._mutex_handle = None
+
+    def try_send_to_existing(self, file_paths: list[str], timeout_ms: int = 5000) -> bool:
+        """プライマリプロセスのIPCサーバー準備完了を待ちながら確実にファイル一覧を送信する"""
         payload = json.dumps({"files": file_paths}, ensure_ascii=False).encode("utf-8") + b"\n"
-        socket.write(payload)
-        socket.flush()
-        socket.waitForBytesWritten(500)
-        socket.waitForReadyRead(500)
-        socket.disconnectFromServer()
-        return True
+        deadline = time.monotonic() + (timeout_ms / 1000.0)
+
+        while True:
+            socket = QLocalSocket()
+            socket.connectToServer(self.server_name)
+            if socket.waitForConnected(250):
+                socket.write(payload)
+                socket.flush()
+                if socket.waitForBytesWritten(1000) and socket.waitForReadyRead(2000):
+                    resp = bytes(socket.readAll())
+                    socket.disconnectFromServer()
+                    if b"OK" in resp:
+                        return True
+                else:
+                    socket.abort()
+            else:
+                socket.abort()
+
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
 
     def start_server(self):
         self.server = QLocalServer()
@@ -5148,12 +5201,28 @@ class SingleInstanceBridge:
         self.server.newConnection.connect(self._on_new_connection)
 
     def stop(self):
+        self._batch_timer.stop()
         if self.server is not None:
             try:
                 self.server.close()
             except Exception:
                 pass
             self.server = None
+        self._release_mutex()
+
+    def _enqueue_files(self, files: list[str]):
+        if not files:
+            self.on_files_received([])
+            return
+        self._pending_files.extend(files)
+        self._batch_timer.start()
+
+    def _flush_pending_files(self):
+        if not self._pending_files:
+            return
+        batch = self._pending_files
+        self._pending_files = []
+        self.on_files_received(batch)
 
     def _on_new_connection(self):
         if self.server is None:
@@ -5190,7 +5259,7 @@ class SingleInstanceBridge:
             msg = json.loads(raw_line.splitlines()[0])
             files = msg.get("files", [])
             if isinstance(files, list):
-                self.on_files_received(files)
+                self._enqueue_files(files)
         except Exception:
             pass
         finally:
@@ -5243,9 +5312,14 @@ def main():
     manager = WindowManager()
     ipc = SingleInstanceBridge(IPC_SERVER_NAME, manager.open_files)
 
-    # すでに起動中のインスタンスがあればファイルを転送して即座に開かせる
-    if ipc.try_send_to_existing(initial_files):
-        sys.exit(0)
+    # Named Mutexでプライマリインスタンスを原子的に確定し、
+    # 後発プロセスはサーバー起動完了を待ってから確実にファイルを引き渡す
+    if not ipc.acquire_primary_lock():
+        if ipc.try_send_to_existing(initial_files, timeout_ms=5000):
+            sys.exit(0)
+        # タイムアウト時のみフェイルセーフで既存サーバーを確認して続行
+        if not ipc.acquire_primary_lock():
+            sys.exit(0)
 
     app.aboutToQuit.connect(ipc.stop)
     ipc.start_server()
