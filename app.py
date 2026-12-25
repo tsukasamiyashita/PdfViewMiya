@@ -3,6 +3,7 @@ import ctypes
 import heapq
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -142,6 +143,20 @@ def format_paper_size(width_pt: float, height_pt: float, rotation: int = 0) -> s
     if paper_name:
         return f"{paper_name} {orientation} ({w_mm:.0f} × {h_mm:.0f} mm)"
     return f"{w_mm:.0f} × {h_mm:.0f} mm ({orientation})"
+
+
+_NATURAL_SPLIT_RE = re.compile(r"(\d+)")
+
+
+def natural_sort_key(path: str) -> tuple:
+    """ファイル名を大文字小文字を区別せず自然順（例: 2 < 10）で並べるソートキー"""
+    name = os.path.basename(path).casefold()
+    parts = tuple(
+        (0, int(tok)) if tok.isdigit() else (1, tok)
+        for tok in _NATURAL_SPLIT_RE.split(name)
+        if tok
+    )
+    return (parts, name, os.path.normcase(path))
 
 
 def normalize_file_arg(arg: str) -> str | None:
@@ -4740,15 +4755,25 @@ class PdfViewMiya(QMainWindow):
     def load_pdfs(self, file_paths: list[str]):
         if not file_paths:
             return
-        last_idx = -1
-        for path in file_paths:
+        # 重複を除き、ファイル名の昇順（自然順）に並べてからタブを開く
+        unique_paths: list[str] = []
+        seen: set[str] = set()
+        for p in file_paths:
+            norm = os.path.normcase(os.path.abspath(p)) if p else ""
+            if norm and norm not in seen:
+                seen.add(norm)
+                unique_paths.append(p)
+        sorted_paths = sorted(unique_paths, key=natural_sort_key)
+
+        first_idx = -1
+        for path in sorted_paths:
             idx = self._open_pdf_into_tab(path, activate=False)
-            if idx >= 0:
-                last_idx = idx
-        if last_idx >= 0:
+            if idx >= 0 and first_idx < 0:
+                first_idx = idx
+        if first_idx >= 0:
             self.central_stack.setCurrentIndex(1)
-            self.tab_widget.setCurrentIndex(last_idx)
-            self._on_tab_changed(last_idx)
+            self.tab_widget.setCurrentIndex(first_idx)
+            self._on_tab_changed(first_idx)
 
     def load_pdf(self, file_path: str) -> bool:
         idx = self._open_pdf_into_tab(file_path, activate=True)
@@ -5132,7 +5157,7 @@ class SingleInstanceBridge:
         self._pending_files: list[str] = []
         self._batch_timer = QTimer()
         self._batch_timer.setSingleShot(True)
-        self._batch_timer.setInterval(80)
+        self._batch_timer.setInterval(150)
         self._batch_timer.timeout.connect(self._flush_pending_files)
 
     def acquire_primary_lock(self) -> bool:
@@ -5324,14 +5349,10 @@ def main():
     app.aboutToQuit.connect(ipc.stop)
     ipc.start_server()
 
+    manager.create_window()
     if initial_files:
-        win = manager.create_window()
-        QTimer.singleShot(
-            0,
-            lambda w=win, ps=list(initial_files): w.load_pdfs(ps) if w in manager.windows else None,
-        )
-    else:
-        manager.create_window()
+        # 起動直後に並列起動された後発プロセスのファイルとまとめて昇順ソートして開く
+        ipc._enqueue_files(list(initial_files))
 
     sys.exit(app.exec())
 
