@@ -34,7 +34,7 @@ jobs:
         pyinstaller
         --onefile
         --noconsole
-        --name "PdfViewMiya-v2.0.1"
+        --name "PdfViewMiya-v2.1.0"
         --icon "app_icon.ico"
         --add-data "app_icon.ico;."
         --add-data "readme.md;."
@@ -47,5 +47,5 @@ jobs:
     - name: Upload Artifact
       uses: actions/upload-artifact@v4
       with:
-        name: PdfViewMiya-v2.0.1
-        path: dist/PdfViewMiya-v2.0.1.exe
+        name: PdfViewMiya-v2.1.0
+        path: dist/PdfViewMiya-v2.1.0.exe

@@ -25,7 +25,7 @@ except ImportError:
 
 from PyQt6.QtCore import (
     Qt, QTimer, QRect, QRectF, QPointF, QSize, QEvent, QUrl,
-    QThread, pyqtSignal, QSettings
+    QThread, pyqtSignal, QSettings, QCoreApplication
 )
 from PyQt6.QtGui import (
     QPixmap, QImage, QPainter, QPainterPath, QAction, QKeySequence,
@@ -45,7 +45,7 @@ from PyQt6.QtWidgets import (
 )
 
 APP_NAME = "PdfViewMiya"
-APP_VERSION = "v2.0.1"
+APP_VERSION = "v2.1.0"
 ORG_NAME = "MiyaTools"
 PROG_ID = "PdfViewMiya.Document"
 IPC_SERVER_NAME = "PdfViewMiya_SingleInstance_v1"
@@ -2133,10 +2133,11 @@ class HelpDialog(QDialog):
         nl.addWidget(n_title)
 
         n_body = QLabel(
-            "・ツールバーに印刷アイコンとボタンを追加し、ワンクリックでアクセス可能に\n"
-            "・印刷プレビュー画面を新設（範囲指定・用紙の向き自動/縦/横切り替え・ズーム確認）\n"
-            "・ヘルプ画面をカード＆タブ形式の見やすいデザインへ刷新\n"
-            "・エクスプローラーからのダブルクリック起動（関連付け設定）と高速非同期描画を搭載"
+            "・複数 PDF を 1 つのウィンドウ内で閲覧できるタブ機能を追加（並べ替え・中クリック閉じる対応）\n"
+            "・複数ファイルの同時オープンを高速化し、ファイル名の昇順（自然順）で並ぶように改善\n"
+            "・PDF を開いた際にページ全体が画面に収まる「全体」表示を初期設定に変更\n"
+            "・ステータスバーによく使う操作を常時表示し、ホバーで開くショートカット早見表を追加\n"
+            "・遅延ページ初期化・共有単一ワーカー化・RGB32 バックグラウンド変換で大幅高速化"
         )
         n_body.setWordWrap(True)
         n_body.setStyleSheet("font-size: 12px; color: #334155; line-height: 1.55;")
@@ -2500,6 +2501,17 @@ class PdfRenderWorker(QThread):
                 self._queue = kept
                 self._queued_keys = {(t[2], t[3], t[4]) for t in kept}
 
+    def cancel_other_docs(self, active_doc_id: int):
+        """タブ切り替え時に非アクティブタブの未処理リクエストを破棄しアクティブタブを最優先化する"""
+        with self._cond:
+            if not self._queue:
+                return
+            kept = [t for t in self._queue if t[2] == active_doc_id]
+            if len(kept) != len(self._queue):
+                heapq.heapify(kept)
+                self._queue = kept
+                self._queued_keys = {(t[2], t[3], t[4]) for t in kept}
+
     def stop(self):
         with self._cond:
             self._running = False
@@ -2618,14 +2630,15 @@ class PdfRenderWorker(QThread):
                         mat = fitz.Matrix(zoom * eff_dpr, zoom * eff_dpr).prerotate(rotation)
                         pix = page.get_pixmap(matrix=mat, alpha=False)
 
-                        # スレッド間で安全に渡すため QImage をコピーしてバッファを独立させる
+                        # バックグラウンドで直接 32bit RGB32 へ変換＋独立バッファ化し、
+                        # メインスレッドの QPixmap.fromImage 変換コピーをゼロ化する
                         qimg = QImage(
                             pix.samples,
                             pix.width,
                             pix.height,
                             pix.stride,
                             QImage.Format.Format_RGB888,
-                        ).copy()
+                        ).convertToFormat(QImage.Format.Format_RGB32)
                     qimg.setDevicePixelRatio(eff_dpr)
 
                     with self._lock:
@@ -2867,6 +2880,9 @@ class PdfTabView(QWidget):
         self.is_single_page_mode = False
         self.auto_fit_mode: str | None = None  # "width", "page", or None
         self._is_active_tab = False
+        self._pages_initialized = False
+        self._layout_initialized = False
+        self._toc_loaded = False
 
         # 目次とページの対応管理
         self._toc_items_by_page: list[tuple[int, QTreeWidgetItem]] = []
@@ -2923,13 +2939,21 @@ class PdfTabView(QWidget):
         self._close_current_document()
 
     def set_active_tab(self, active: bool):
-        """タブの表示状態変更に応じてレンダリング要求とフィット追従を制御する"""
+        """タブの表示状態変更に応じて遅延初期化・最優先描画・フィット追従を制御する"""
         self._is_active_tab = active
         if not active or not self.doc or self.doc.is_closed:
             return
-        if self.auto_fit_mode in ("width", "page"):
-            self._resize_timer.start()
-        self.on_scroll(request_renders=True)
+        self._render_worker.cancel_other_docs(self._doc_id)
+        if not self._pages_initialized:
+            self.ensure_pages_initialized()
+            self.state_changed.emit()
+            return
+        if self.auto_fit_mode == "width":
+            self.fit_to_width(auto=True)
+        elif self.auto_fit_mode == "page":
+            self.fit_to_page(auto=True)
+        else:
+            self.on_scroll(request_renders=True)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -3242,6 +3266,9 @@ class PdfTabView(QWidget):
         self._toc_sorted_items.clear()
         self._loaded_page_indices.clear()
         self._active_single_page = -1
+        self._pages_initialized = False
+        self._layout_initialized = False
+        self._toc_loaded = False
         self._zoom_render_timer.stop()
         self._clear_search_state()
         self._clear_page_widgets()
@@ -3255,18 +3282,22 @@ class PdfTabView(QWidget):
         self.page_widgets.clear()
         self._loaded_page_indices.clear()
         self._active_single_page = -1
+        self._layout_initialized = False
 
-    def set_document(self, norm_path: str, new_doc, password_used: str, base_rects: list[fitz.Rect]):
-        """検証・認証済みの PDF ドキュメントをこのタブへ反映する"""
+    def set_document(self, norm_path: str, new_doc, password_used: str, first_page_rect: fitz.Rect):
+        """検証・認証済みの PDF ドキュメントをこのタブへ登録する（ページと目次は表示時に遅延構築）"""
         self._close_current_document()
         self.doc = new_doc
         self.file_path = norm_path
         self._doc_password = password_used
-        self.page_base_rects = base_rects
+        self.page_base_rects = [first_page_rect]
         self.zoom = DEFAULT_ZOOM
         self.rotation = 0
         self.current_page = 0
         self.auto_fit_mode = "page"
+        self._pages_initialized = False
+        self._layout_initialized = False
+        self._toc_loaded = False
 
         self._render_generation += 1
         self._render_worker.open_document(
@@ -3274,11 +3305,32 @@ class PdfTabView(QWidget):
         )
 
         self.close_search_bar()
-        self.load_toc()
+        if self._is_active_tab:
+            self.ensure_pages_initialized()
+        self.state_changed.emit()
+
+    def ensure_pages_initialized(self):
+        """タブが初めて表示・操作されたときに全ページの矩形とウィジェットを 1 回だけ構築する"""
+        if self._pages_initialized or not self.doc or self.doc.is_closed:
+            return
+        with FITZ_LOCK:
+            page_count = self.doc.page_count
+            if len(self.page_base_rects) != page_count:
+                first_rect = self.page_base_rects[0] if self.page_base_rects else fitz.Rect(self.doc.load_page(0).rect)
+                self.page_base_rects = [first_rect] + [
+                    fitz.Rect(self.doc.load_page(i).rect) for i in range(1, page_count)
+                ]
+        self._pages_initialized = True
         self.setup_pages()
         self.scroll_area.verticalScrollBar().setValue(0)
         self.scroll_area.horizontalScrollBar().setValue(0)
-        self.state_changed.emit()
+
+    def ensure_toc_loaded(self):
+        """目次パネルを開いたときに初めて目次ツリーを構築する"""
+        if self._toc_loaded or not self.doc or self.doc.is_closed:
+            return
+        self._toc_loaded = True
+        self.load_toc()
 
     # ---------------- 目次（TOC） ----------------
 
@@ -3348,6 +3400,8 @@ class PdfTabView(QWidget):
         self.toc_visibility_changed.emit(False)
 
     def toggle_toc(self, checked: bool):
+        if checked:
+            self.ensure_toc_loaded()
         self.toc_panel.setVisible(checked)
         if checked:
             self._highlight_current_toc_item()
@@ -3378,6 +3432,7 @@ class PdfTabView(QWidget):
         self.is_single_page_mode = checked
         if not self.doc:
             return
+        self.ensure_pages_initialized()
 
         if checked:
             if self.auto_fit_mode is None:
@@ -3442,7 +3497,10 @@ class PdfTabView(QWidget):
             self.apply_transformations(keep_preview=False)
 
     def _compute_logical_page_size(self, page_index: int, zoom: float, rotation: int) -> tuple[int, int]:
-        rect = self.page_base_rects[page_index]
+        if not self.page_base_rects:
+            return 1, 1
+        safe_idx = max(0, min(page_index, len(self.page_base_rects) - 1))
+        rect = self.page_base_rects[safe_idx]
         if rotation % 180 != 0:
             w, h = rect.height * zoom, rect.width * zoom
         else:
@@ -3564,6 +3622,7 @@ class PdfTabView(QWidget):
         finally:
             self.scroll_widget.setUpdatesEnabled(True)
 
+        self._layout_initialized = True
         self._sync_zoom_display()
         self.on_scroll(request_renders=self._is_active_tab and (not defer_render))
 
@@ -3720,7 +3779,10 @@ class PdfTabView(QWidget):
             self.scroll_area.verticalScrollBar().setValue(max(0, y_pos - 12))
 
     def jump_to_page(self, page_num: int):
-        if not self.doc or not self.page_widgets:
+        if not self.doc:
+            return
+        self.ensure_pages_initialized()
+        if not self.page_widgets:
             return
 
         target_index = page_num - 1
@@ -3807,6 +3869,7 @@ class PdfTabView(QWidget):
     def fit_to_width(self, auto: bool = False):
         if not self.doc or self.doc.is_closed or not self.page_base_rects:
             return
+        self.ensure_pages_initialized()
         if not auto:
             self.auto_fit_mode = "width"
             self._sync_fit_action_states()
@@ -3814,12 +3877,17 @@ class PdfTabView(QWidget):
         base_w, _ = self._compute_logical_page_size(self.current_page, 1.0, self.rotation)
         viewport_width = max(100, self.scroll_area.viewport().width() - 44)
         new_zoom = max(MIN_ZOOM, min(MAX_ZOOM, viewport_width / max(1, base_w)))
+        if self._layout_initialized and abs(new_zoom - self.zoom) < 1e-3:
+            self._sync_zoom_display()
+            self.on_scroll(request_renders=self._is_active_tab)
+            return
         self.zoom = new_zoom
         self.apply_transformations(keep_preview=True, preserve_anchor=not auto)
 
     def fit_to_page(self, auto: bool = False):
         if not self.doc or self.doc.is_closed or not self.page_base_rects:
             return
+        self.ensure_pages_initialized()
         if not auto:
             self.auto_fit_mode = "page"
             self._sync_fit_action_states()
@@ -3828,7 +3896,12 @@ class PdfTabView(QWidget):
         viewport_width = max(100, self.scroll_area.viewport().width() - 44)
         viewport_height = max(100, self.scroll_area.viewport().height() - 44)
         new_zoom = min(viewport_width / max(1, base_w), viewport_height / max(1, base_h))
-        self.zoom = max(MIN_ZOOM, min(MAX_ZOOM, new_zoom))
+        clamped = max(MIN_ZOOM, min(MAX_ZOOM, new_zoom))
+        if self._layout_initialized and abs(clamped - self.zoom) < 1e-3:
+            self._sync_zoom_display()
+            self.on_scroll(request_renders=self._is_active_tab)
+            return
+        self.zoom = clamped
         self.apply_transformations(keep_preview=True, preserve_anchor=not auto)
 
     def rotate_cw(self):
@@ -3900,6 +3973,7 @@ class PdfTabView(QWidget):
             self.search_next()
 
     def _execute_search(self, query: str):
+        self.ensure_pages_initialized()
         self._clear_search_state()
         self._search_query = query
         search_gen = self._search_gen
@@ -4013,6 +4087,7 @@ class PdfTabView(QWidget):
     def print_pdf(self):
         if not self.doc or self.doc.is_closed:
             return
+        self.ensure_pages_initialized()
         dlg = PrintPreviewDialog(self, parent=self.window())
         dlg.exec()
 
@@ -4141,6 +4216,7 @@ class PdfViewMiya(QMainWindow):
         # 設定管理
         self.settings = QSettings(ORG_NAME, APP_NAME)
         self.is_updating_ui = False
+        self._startup_time = time.monotonic()
 
         # 全タブ共有の単一レンダリングワーカー（PyMuPDFのスレッド競合・白紙化を完全防止）
         self._next_doc_id = 1
@@ -4734,10 +4810,13 @@ class PdfViewMiya(QMainWindow):
         )
         self.status_file_label.setToolTip(tab.file_path or "")
 
-        rect = tab.page_base_rects[tab.current_page]
-        self.status_paper_label.setText(
-            format_paper_size(rect.width, rect.height, tab.rotation)
-        )
+        if 0 <= tab.current_page < len(tab.page_base_rects):
+            rect = tab.page_base_rects[tab.current_page]
+            self.status_paper_label.setText(
+                format_paper_size(rect.width, rect.height, tab.rotation)
+            )
+        else:
+            self.status_paper_label.setText("")
 
         rot_text = f"  |  回転 {tab.rotation}°" if tab.rotation else ""
         self.status_zoom_label.setText(f"{int(round(tab.zoom * 100))}%{rot_text}")
@@ -4752,7 +4831,29 @@ class PdfViewMiya(QMainWindow):
         if file_paths:
             self.load_pdfs(file_paths)
 
-    def load_pdfs(self, file_paths: list[str]):
+    def _reorder_tabs_by_name(self):
+        """起動直後の並列受信で順序が前後したタブをファイル名昇順（自然順）へ高速整列する"""
+        count = self.tab_widget.count()
+        if count <= 1:
+            return
+        tabs: list[PdfTabView] = []
+        for i in range(count):
+            w = self.tab_widget.widget(i)
+            if isinstance(w, PdfTabView):
+                tabs.append(w)
+        sorted_tabs = sorted(tabs, key=lambda t: natural_sort_key(t.file_path or ""))
+        if sorted_tabs == tabs:
+            return
+
+        bar = self.tab_widget.tabBar()
+        self.tab_widget.blockSignals(True)
+        for target_idx, tab in enumerate(sorted_tabs):
+            curr_idx = self.tab_widget.indexOf(tab)
+            if curr_idx >= 0 and curr_idx != target_idx:
+                bar.moveTab(curr_idx, target_idx)
+        self.tab_widget.blockSignals(False)
+
+    def load_pdfs(self, file_paths: list[str], from_ipc: bool = False):
         if not file_paths:
             return
         # 重複を除き、ファイル名の昇順（自然順）に並べてからタブを開く
@@ -4766,34 +4867,56 @@ class PdfViewMiya(QMainWindow):
         sorted_paths = sorted(unique_paths, key=natural_sort_key)
 
         first_idx = -1
+        opened_paths: list[str] = []
         for path in sorted_paths:
-            idx = self._open_pdf_into_tab(path, activate=False)
+            idx, opened_norm = self._open_pdf_into_tab(path, activate=False, defer_recent=True)
             if idx >= 0 and first_idx < 0:
                 first_idx = idx
+            if opened_norm:
+                opened_paths.append(opened_norm)
+
+        if opened_paths:
+            self._add_recent_files(opened_paths)
+
+        # 起動直後（2秒以内）の複数並列オープン時は、初回タブを含め全体を自然順ソートして先頭を表示
+        if from_ipc and (time.monotonic() - self._startup_time) <= 2.0 and self.tab_widget.count() > 1:
+            self._reorder_tabs_by_name()
+            first_idx = 0
+
         if first_idx >= 0:
+            self.tab_widget.blockSignals(True)
             self.central_stack.setCurrentIndex(1)
             self.tab_widget.setCurrentIndex(first_idx)
+            self.tab_widget.blockSignals(False)
             self._on_tab_changed(first_idx)
 
     def load_pdf(self, file_path: str) -> bool:
-        idx = self._open_pdf_into_tab(file_path, activate=True)
+        idx, _ = self._open_pdf_into_tab(file_path, activate=True, defer_recent=False)
         return idx >= 0
 
-    def _open_pdf_into_tab(self, file_path: str, activate: bool = True) -> int:
+    def _open_pdf_into_tab(
+        self,
+        file_path: str,
+        activate: bool = True,
+        defer_recent: bool = False,
+    ) -> tuple[int, str | None]:
         norm_path = normalize_file_arg(file_path)
         if not norm_path:
             QMessageBox.warning(self, "エラー", f"ファイルが見つかりません:\n{file_path}")
-            return -1
+            return -1, None
 
         # すでに開いているタブがあればそのまま返す
         existing_idx = self._find_tab_by_path(norm_path)
         if existing_idx >= 0:
             if activate:
+                self.tab_widget.blockSignals(True)
                 self.central_stack.setCurrentIndex(1)
                 self.tab_widget.setCurrentIndex(existing_idx)
-            return existing_idx
+                self.tab_widget.blockSignals(False)
+                self._on_tab_changed(existing_idx)
+            return existing_idx, None
 
-        # 検証・認証してから新規タブを作成する（安全設計・FITZ_LOCKで保護）
+        # 検証・認証と先頭ページサイズのみ取得（残りページは表示時に遅延構築して高速化）
         new_doc = None
         password_used = ""
         try:
@@ -4812,7 +4935,7 @@ class PdfViewMiya(QMainWindow):
                     if not ok:
                         with FITZ_LOCK:
                             new_doc.close()
-                        return -1
+                        return -1, None
                     with FITZ_LOCK:
                         ok_auth = new_doc.authenticate(pwd)
                     if ok_auth:
@@ -4823,14 +4946,14 @@ class PdfViewMiya(QMainWindow):
                 if not authenticated:
                     with FITZ_LOCK:
                         new_doc.close()
-                    return -1
+                    return -1, None
 
             with FITZ_LOCK:
                 if new_doc.page_count <= 0:
                     new_doc.close()
                     QMessageBox.warning(self, "エラー", "このPDFには表示可能なページがありません。")
-                    return -1
-                base_rects = [fitz.Rect(new_doc.load_page(i).rect) for i in range(new_doc.page_count)]
+                    return -1, None
+                first_page_rect = fitz.Rect(new_doc.load_page(0).rect)
         except Exception as e:
             if new_doc is not None:
                 try:
@@ -4839,7 +4962,7 @@ class PdfViewMiya(QMainWindow):
                 except Exception:
                     pass
             QMessageBox.critical(self, "エラー", f"PDFの読み込みに失敗しました:\n{e}")
-            return -1
+            return -1, None
 
         doc_id = self._next_doc_id
         self._next_doc_id += 1
@@ -4863,11 +4986,12 @@ class PdfViewMiya(QMainWindow):
             self.tab_widget.setCurrentIndex(idx)
         self.tab_widget.blockSignals(False)
 
-        tab.set_document(norm_path, new_doc, password_used, base_rects)
-        self._add_recent_file(norm_path)
+        tab.set_document(norm_path, new_doc, password_used, first_page_rect)
+        if not defer_recent:
+            self._add_recent_file(norm_path)
         if activate:
             self._on_tab_changed(idx)
-        return idx
+        return idx, norm_path
 
     # ---------------- アクティブタブへの操作委譲 ----------------
 
@@ -4970,12 +5094,22 @@ class PdfViewMiya(QMainWindow):
         return [p for p in (val or []) if isinstance(p, str)]
 
     def _add_recent_file(self, file_path: str):
-        norm = os.path.abspath(file_path)
-        recents = [p for p in self._get_recent_files() if os.path.normcase(p) != os.path.normcase(norm)]
-        recents.insert(0, norm)
+        self._add_recent_files([file_path])
+
+    def _add_recent_files(self, file_paths: list[str]):
+        if not file_paths:
+            return
+        recents = self._get_recent_files()
+        last_dir = ""
+        for fp in reversed(file_paths):
+            norm = os.path.abspath(fp)
+            recents = [p for p in recents if os.path.normcase(p) != os.path.normcase(norm)]
+            recents.insert(0, norm)
+            last_dir = os.path.dirname(norm)
         recents = recents[:10]
         self.settings.setValue("recent_files", recents)
-        self.settings.setValue("last_dir", os.path.dirname(norm))
+        if last_dir:
+            self.settings.setValue("last_dir", last_dir)
         self._update_recent_files_menu()
 
     def _update_recent_files_menu(self):
@@ -5131,12 +5265,12 @@ class WindowManager:
             win = self.create_window()
             QTimer.singleShot(
                 0,
-                lambda w=win, ps=list(paths): w.load_pdfs(ps) if w in self.windows else None,
+                lambda w=win, ps=list(paths): w.load_pdfs(ps, from_ipc=True) if w in self.windows else None,
             )
             return
         win = self.windows[-1]
         self._activate_window(win)
-        win.load_pdfs(paths)
+        win.load_pdfs(paths, from_ipc=True)
 
     def _on_window_closed(self, win):
         if win in self.windows:
@@ -5148,17 +5282,14 @@ class SingleInstanceBridge:
 
     ERROR_ALREADY_EXISTS = 183
 
-    def __init__(self, server_name: str, on_files_received):
+    def __init__(self, server_name: str, on_files_received=None):
         self.server_name = server_name
         self.mutex_name = f"Local\\{server_name}_Mutex"
         self.on_files_received = on_files_received
         self.server: QLocalServer | None = None
         self._mutex_handle = None
         self._pending_files: list[str] = []
-        self._batch_timer = QTimer()
-        self._batch_timer.setSingleShot(True)
-        self._batch_timer.setInterval(150)
-        self._batch_timer.timeout.connect(self._flush_pending_files)
+        self._batch_timer: QTimer | None = None
 
     def acquire_primary_lock(self) -> bool:
         """OSレベルのNamed Mutexでプライマリインスタンスを原子的に判定する"""
@@ -5219,6 +5350,11 @@ class SingleInstanceBridge:
             time.sleep(0.05)
 
     def start_server(self):
+        if self._batch_timer is None:
+            self._batch_timer = QTimer()
+            self._batch_timer.setSingleShot(True)
+            self._batch_timer.setInterval(100)
+            self._batch_timer.timeout.connect(self._flush_pending_files)
         self.server = QLocalServer()
         if not self.server.listen(self.server_name):
             QLocalServer.removeServer(self.server_name)
@@ -5226,7 +5362,8 @@ class SingleInstanceBridge:
         self.server.newConnection.connect(self._on_new_connection)
 
     def stop(self):
-        self._batch_timer.stop()
+        if self._batch_timer is not None:
+            self._batch_timer.stop()
         if self.server is not None:
             try:
                 self.server.close()
@@ -5237,17 +5374,22 @@ class SingleInstanceBridge:
 
     def _enqueue_files(self, files: list[str]):
         if not files:
-            self.on_files_received([])
+            if self.on_files_received is not None:
+                self.on_files_received([])
             return
         self._pending_files.extend(files)
-        self._batch_timer.start()
+        if self._batch_timer is not None:
+            self._batch_timer.start()
+        else:
+            self._flush_pending_files()
 
     def _flush_pending_files(self):
         if not self._pending_files:
             return
         batch = self._pending_files
         self._pending_files = []
-        self.on_files_received(batch)
+        if self.on_files_received is not None:
+            self.on_files_received(batch)
 
     def _on_new_connection(self):
         if self.server is None:
@@ -5327,6 +5469,14 @@ def main():
         print(msg)
         sys.exit(0 if ok else 1)
 
+    # GUI (QApplication / スタイルシート / アイコン) を初期化する前に
+    # Named Mutex でセカンダリ判定を行い、2個目以降は超軽量送信のみで即終了する
+    ipc = SingleInstanceBridge(IPC_SERVER_NAME)
+    if not ipc.acquire_primary_lock():
+        _core_app = QCoreApplication(sys.argv)
+        ipc.try_send_to_existing(initial_files, timeout_ms=5000)
+        sys.exit(0)
+
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(APP_VERSION)
@@ -5335,24 +5485,17 @@ def main():
     apply_light_theme(app)
 
     manager = WindowManager()
-    ipc = SingleInstanceBridge(IPC_SERVER_NAME, manager.open_files)
-
-    # Named Mutexでプライマリインスタンスを原子的に確定し、
-    # 後発プロセスはサーバー起動完了を待ってから確実にファイルを引き渡す
-    if not ipc.acquire_primary_lock():
-        if ipc.try_send_to_existing(initial_files, timeout_ms=5000):
-            sys.exit(0)
-        # タイムアウト時のみフェイルセーフで既存サーバーを確認して続行
-        if not ipc.acquire_primary_lock():
-            sys.exit(0)
-
+    ipc.on_files_received = manager.open_files
     app.aboutToQuit.connect(ipc.stop)
     ipc.start_server()
 
-    manager.create_window()
+    win = manager.create_window()
     if initial_files:
-        # 起動直後に並列起動された後発プロセスのファイルとまとめて昇順ソートして開く
-        ipc._enqueue_files(list(initial_files))
+        # 単一ファイル起動は 0ms 遅延で即時オープン（後続並列ファイル到着時は自動で昇順整列）
+        QTimer.singleShot(
+            0,
+            lambda w=win, ps=list(initial_files): w.load_pdfs(ps) if w in manager.windows else None,
+        )
 
     sys.exit(app.exec())
 
